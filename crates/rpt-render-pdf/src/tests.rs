@@ -712,12 +712,23 @@ fn the_font_source_picks_the_face_the_writer_subsets() {
 /// Every family whose host-resolved face differs from what the bundled set resolves it to, found by
 /// hashing both databases' resolved face bytes.
 ///
+/// Families already present in `bundled` (such as a distro-packaged `DejaVu Sans` or `Liberation`
+/// face whose file bytes differ from the vendored copy while sharing the same PostScript name) are
+/// excluded, because `the_font_source_picks_the_face_the_writer_subsets` asserts the embedded
+/// PostScript name changes between `System` and `Bundled`.
+///
 /// Enumerated from the host database's own inventory rather than from a fixed candidate list: a list
 /// names the families one machine happened to have, and on a runner without them the whole check
 /// evaporates. Capped so the caller renders a bounded number of PDFs.
 fn families_the_bundled_set_lacks() -> Vec<String> {
     let system = rpt_text::FontDb::with_system_fonts();
     let bundled = rpt_text::FontDb::bundled();
+    let bundled_families: std::collections::HashSet<String> = bundled
+        .inventory()
+        .faces
+        .into_iter()
+        .map(|f| f.family.to_ascii_lowercase())
+        .collect();
     let face_hash = |db: &rpt_text::FontDb, family: &str| {
         let spec = FontSpec {
             family: family.to_string(),
@@ -736,9 +747,12 @@ fn families_the_bundled_set_lacks() -> Vec<String> {
     families.dedup();
     families
         .into_iter()
-        .filter(|family| match face_hash(&system, family) {
-            Some(host) => Some(host) != face_hash(&bundled, family),
-            None => false,
+        .filter(|family| {
+            !bundled_families.contains(&family.to_ascii_lowercase())
+                && match face_hash(&system, family) {
+                    Some(host) => Some(host) != face_hash(&bundled, family),
+                    None => false,
+                }
         })
         .take(4)
         .collect()
