@@ -615,6 +615,92 @@ fn picture_drawn_into_its_object_box() {
 }
 
 #[test]
+fn html_and_rtf_text_interpretation_render_styled_paragraphs() {
+    let make_field = |name: &str, col: &str, tf: rpt_model::TextFormat| {
+        let mut o = ReportObject::default();
+        o.name = name.into();
+        o.bounds = Rect {
+            left: Twips(0),
+            top: Twips(0),
+            width: Twips(5000),
+            height: Twips(300),
+        };
+        o.format.can_grow = true;
+        o.kind = ReportObjectKind::Field(Box::new(FieldObject {
+            data_source: format!("{{{col}}}"),
+            ref_kind: FieldRefKind::DatabaseField,
+            font_color: rpt_model::FontColor {
+                font: rpt_model::Font {
+                    name: "Arial".into(),
+                    size_pt: 10.0,
+                    weight: 400,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            format: Some(rpt_model::FieldFormat {
+                string: rpt_model::StringFieldFormat {
+                    text_format: tf,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        }));
+        o
+    };
+
+    let mut report = tiny_report(15840);
+    report.report_definition.areas[1].sections[0].objects = vec![
+        make_field("HtmlField", "t.html", rpt_model::TextFormat::HTMLText),
+        make_field("RtfField", "t.rtf", rpt_model::TextFormat::RTFText),
+    ];
+    let saved = rpt_model::SavedData {
+        columns: vec![
+            rpt_model::SavedColumn {
+                name: "t.html".into(),
+                value_type: FieldValueType::String,
+            },
+            rpt_model::SavedColumn {
+                name: "t.rtf".into(),
+                value_type: FieldValueType::String,
+            },
+        ],
+        rows: vec![vec![
+            Some("<p><b>Bold &amp; Clean</b></p><p>Line 2</p>".into()),
+            Some(r#"{\rtf1\ansi\i\fs24 Italic RTF\par Second}"#.into()),
+        ]],
+        ..Default::default()
+    };
+    let doc = rendered(&report, &saved);
+    let runs: Vec<(&str, bool, bool, f32)> = doc.pages[0]
+        .ops
+        .iter()
+        .filter_map(|op| match op {
+            DrawOp::Text(t) => Some((t.text.as_str(), t.font.bold, t.font.italic, t.font.size_pt)),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        runs.iter().any(|&(s, b, _, _)| s == "Bold & Clean" && b),
+        "HTML bold run missing: {runs:?}"
+    );
+    assert!(
+        runs.iter().any(|&(s, _, _, _)| s == "Line 2"),
+        "HTML second paragraph missing: {runs:?}"
+    );
+    assert!(
+        runs.iter()
+            .any(|&(s, _, it, sz)| s == "Italic RTF" && it && (sz - 12.0).abs() < 0.01),
+        "RTF italic 12pt run missing: {runs:?}"
+    );
+    assert!(
+        runs.iter().any(|&(s, _, _, _)| s == "Second"),
+        "RTF second paragraph missing: {runs:?}"
+    );
+}
+
+#[test]
 fn group_footers_pair_to_header_levels_by_name_not_position() {
     // Header levels (outermost first): region → level 0, order_date → level 1.
     let header_keys = ["nameHeader".to_string(), "orderdateHeader".to_string()]

@@ -9,9 +9,11 @@ use crate::{
 };
 use rpt_data::{DataContext, GroupInstance, Row};
 use rpt_model::{
-    LineSpacing, Paragraph, ReadingOrder, ReportObject, ReportObjectKind, Section, Twips,
+    LineSpacing, Paragraph, ReadingOrder, ReportObject, ReportObjectKind, Section, TextFormat,
+    Twips,
 };
 use rpt_pages::{FontSpec, ObjectKind, Page, PageCheckpoint, TextAlign, TextLayout};
+use std::borrow::Cow;
 use std::rc::Rc;
 
 /// Wrap `text` to `avail` twips, but break the **first** line at `avail - first` twips — a
@@ -156,28 +158,34 @@ impl<'a> Formatter<'a> {
             _,
             _,
             _,
-            Option<&[Paragraph]>,
+            Option<Cow<'_, [Paragraph]>>,
         ) = match &obj.kind {
-            ReportObjectKind::Field(f) => (
-                {
-                    let (text, mark) = field_text_marked(
-                        self.report,
-                        f,
-                        ctx,
-                        state,
-                        &self.locale,
-                        &self.diagnostics,
-                    );
-                    currency = mark;
-                    text
-                },
-                font_of(&f.font_color.font),
-                cond_color(&f.font_color.condition_formulas, cond::FONT_COLOR, ctx)
-                    .unwrap_or(f.font_color.color),
-                ObjectKind::Field,
-                ReadingOrder::LeftToRight,
-                None,
-            ),
+            ReportObjectKind::Field(f) => {
+                let (text, mark) =
+                    field_text_marked(self.report, f, ctx, state, &self.locale, &self.diagnostics);
+                currency = mark;
+                let text_fmt = f.format.as_ref().map(|ff| ff.string.text_format);
+                let (plain, rich_paras): (String, Option<Cow<'_, [Paragraph]>>) = match text_fmt {
+                    Some(TextFormat::HTMLText) => {
+                        let (p, ps) = crate::rich_text::parse_html(&text, &f.font_color);
+                        (p, Some(Cow::Owned(ps)))
+                    }
+                    Some(TextFormat::RTFText) => {
+                        let (p, ps) = crate::rich_text::parse_rtf(&text, &f.font_color);
+                        (p, Some(Cow::Owned(ps)))
+                    }
+                    _ => (text, None),
+                };
+                (
+                    plain,
+                    font_of(&f.font_color.font),
+                    cond_color(&f.font_color.condition_formulas, cond::FONT_COLOR, ctx)
+                        .unwrap_or(f.font_color.color),
+                    ObjectKind::Field,
+                    ReadingOrder::LeftToRight,
+                    rich_paras,
+                )
+            }
             ReportObjectKind::Text(t) => (
                 text_display(self.report, t, ctx, state, &self.locale, &self.diagnostics),
                 font_of(&t.font_color.font),
@@ -185,7 +193,7 @@ impl<'a> Formatter<'a> {
                     .unwrap_or(t.font_color.color),
                 ObjectKind::Text,
                 t.reading_order,
-                Some(&t.paragraphs),
+                Some(Cow::Borrowed(t.paragraphs.as_slice())),
             ),
             // A field heading is a static column-label text object: its literal is stored (needing
             // no row), drawn with its own font/color, so it resolves like a text object.
@@ -250,7 +258,7 @@ impl<'a> Formatter<'a> {
         };
         let mut lines: Vec<LayoutLine> = Vec::new();
         for (i, seg) in raw.split('\n').enumerate() {
-            let para = paragraphs.and_then(|ps| ps.get(i));
+            let para = paragraphs.as_deref().and_then(|ps| ps.get(i));
             let indent = para.map(|p| p.indent).unwrap_or_default();
             let (left, right, first) = (
                 indent.left_indent.0,

@@ -35,6 +35,7 @@ mod format;
 mod paginate;
 mod place;
 mod resolve;
+mod rich_text;
 mod sections;
 mod tabs;
 mod text;
