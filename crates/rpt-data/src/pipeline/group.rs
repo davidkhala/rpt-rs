@@ -25,6 +25,14 @@ pub(super) fn build_groups(
     let Some(group) = groups.get(level) else {
         return Vec::new();
     };
+    if !group.hierarchical.is_empty() {
+        return arrange_hierarchy(
+            build_specified_order_groups(
+                rows, groups, level, group, summaries, formulas, params, sink,
+            ),
+            group,
+        );
+    }
     if let Some(cond) = group.date_condition {
         // A boolean condition is order-sensitive (a transition / look-ahead break over the ordered
         // rows), not a value bucket, so it takes a dedicated sequential path rather than the
@@ -488,4 +496,238 @@ pub(super) fn ctx_formula(ctx: &DataContext, name: &str) -> Value {
     use rpt_formula::eval::EvalContext;
     ctx.resolve(rpt_formula::RefKind::Formula, name)
         .unwrap_or(Value::Null)
+}
+
+/// Crystal's **Specified Order** grouping (`Group::hierarchical`): evaluate each named bucket's
+/// boolean condition-formula in author-specified order, placing each row into the first matching
+/// bucket and any unmatched rows into a trailing `"Others"` bucket.
+#[allow(clippy::too_many_arguments)]
+fn build_specified_order_groups(
+    rows: &[Row],
+    groups: &[Group],
+    level: usize,
+    group: &Group,
+    summaries: &[SummaryDef],
+    formulas: &FormulaRegistry,
+    params: &Parameters,
+    sink: Option<&dyn DiagnosticSink>,
+) -> Vec<GroupInstance> {
+    let compiled: Vec<(&str, Option<rpt_formula::eval::vm::Chunk>)> = group
+        .hierarchical
+        .iter()
+        .map(|entry| {
+            let cond = entry.condition.trim();
+            if cond.is_empty() {
+                return (entry.value_name.as_str(), None);
+            }
+            let (ast, diags) = rpt_formula::parse(cond, rpt_formula::Syntax::Crystal);
+            if !diags.is_empty() {
+                if let Some(sink) = sink {
+                    sink.report(
+                        EvalDiagnostic::new(
+                            DiagnosticKind::FormulaParse,
+                            format!(
+                                "specified-order bucket '{}' condition parse error: {}",
+                                entry.value_name, diags[0].message
+                            ),
+                        )
+                        .from_source(&group.condition_field),
+                    );
+                }
+                return (entry.value_name.as_str(), None);
+            }
+            (
+                entry.value_name.as_str(),
+                Some(rpt_formula::eval::vm::compile(&ast)),
+            )
+        })
+        .collect();
+
+    let mut named_buckets: Vec<Vec<Row>> = vec![Vec::new(); compiled.len()];
+    let mut others: Vec<Row> = Vec::new();
+
+    for row in rows {
+        let mut ctx = DataContext::new(row, formulas).with_params(params);
+        if let Some(sink) = sink {
+            ctx = ctx.with_diagnostics(sink);
+        }
+        let mut matched_idx = None;
+        for (i, (_, chunk)) in compiled.iter().enumerate() {
+            let Some(chunk) = chunk else {
+                continue;
+            };
+            match rpt_formula::eval::vm::run(chunk, &ctx) {
+                Ok(Value::Bool(true)) => {
+                    matched_idx = Some(i);
+                    break;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    if let Some(sink) = sink {
+                        sink.report(
+                            EvalDiagnostic::new(DiagnosticKind::Formula, e.to_string())
+                                .from_source(&group.condition_field),
+                        );
+                    }
+                }
+            }
+        }
+        if let Some(idx) = matched_idx {
+            named_buckets[idx].push(row.clone());
+        } else {
+            others.push(row.clone());
+        }
+    }
+
+    let mut instances = Vec::new();
+    for ((name, _), bucket) in compiled.into_iter().zip(named_buckets) {
+        if bucket.is_empty() {
+            continue;
+        }
+        instances.push(finish_specified_bucket(
+            name.to_string(),
+            bucket,
+            groups,
+            level,
+            group,
+            summaries,
+            formulas,
+            params,
+            sink,
+        ));
+    }
+    if !others.is_empty() {
+        instances.push(finish_specified_bucket(
+            "Others".to_string(),
+            others,
+            groups,
+            level,
+            group,
+            summaries,
+            formulas,
+            params,
+            sink,
+        ));
+    }
+    instances
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_specified_bucket(
+    name: String,
+    bucket: Vec<Row>,
+    groups: &[Group],
+    level: usize,
+    group: &Group,
+    summaries: &[SummaryDef],
+    formulas: &FormulaRegistry,
+    params: &Parameters,
+    sink: Option<&dyn DiagnosticSink>,
+) -> GroupInstance {
+    let subgroups = build_groups(
+        &bucket,
+        groups,
+        level + 1,
+        summaries,
+        formulas,
+        params,
+        sink,
+    );
+    let group_summaries = summarize(&bucket, summaries, formulas, params);
+    let details = if subgroups.is_empty() {
+        bucket
+    } else {
+        Vec::new()
+    };
+    GroupInstance {
+        level,
+        condition_field: group.condition_field.clone(),
+        key: Value::Str(name),
+        date_condition: group.date_condition,
+        summaries: group_summaries,
+        subgroups,
+        details,
+        hierarchy_children: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod specified_order_tests {
+    use super::*;
+    use crate::build_dataset;
+    use crate::source::{Column, RowSource};
+    use rpt_model::{DataDefinition, FieldValueType, HierarchicalGroupValue};
+
+    struct MemSource {
+        cols: Vec<Column>,
+        rows: Vec<Row>,
+    }
+
+    impl RowSource for MemSource {
+        fn columns(&self) -> &[Column] {
+            &self.cols
+        }
+        fn rows(&self) -> Vec<Row> {
+            self.rows.clone()
+        }
+    }
+
+    #[test]
+    fn specified_order_groups_rows_in_author_order_with_others_catchall() {
+        let cols = vec![
+            Column {
+                name: "orders.priority".into(),
+                value_type: FieldValueType::String,
+            },
+            Column {
+                name: "orders.amount".into(),
+                value_type: FieldValueType::Number,
+            },
+        ];
+        let mut rows = Vec::new();
+        for (prio, amt) in [
+            ("Low", 10.0),
+            ("Urgent", 500.0),
+            ("Normal", 100.0),
+            ("Archive", 5.0),
+            ("Urgent", 250.0),
+        ] {
+            let mut r = Row::default();
+            r.insert("orders.priority", Value::Str(prio.into()));
+            r.insert("orders.amount", Value::Number(amt));
+            rows.push(r);
+        }
+        let src = MemSource { cols, rows };
+
+        let mut def = DataDefinition::default();
+        def.groups.push(Group {
+            condition_field: "orders.priority".into(),
+            hierarchical: vec![
+                HierarchicalGroupValue {
+                    value_name: "High Priority".into(),
+                    condition: r#"{orders.priority} = "Urgent""#.into(),
+                },
+                HierarchicalGroupValue {
+                    value_name: "Standard".into(),
+                    condition: r#"{orders.priority} = "Normal" Or {orders.priority} = "Low""#
+                        .into(),
+                },
+            ],
+            ..Group::default()
+        });
+
+        let ds = build_dataset(&src, &def);
+        let keys: Vec<&Value> = ds.groups.iter().map(|g| &g.key).collect();
+        assert_eq!(
+            keys,
+            vec![
+                &Value::Str("High Priority".into()),
+                &Value::Str("Standard".into()),
+                &Value::Str("Others".into()),
+            ]
+        );
+        assert_eq!(ds.groups[0].details.len(), 2);
+        assert_eq!(ds.groups[1].details.len(), 2);
+        assert_eq!(ds.groups[2].details.len(), 1);
+    }
 }
