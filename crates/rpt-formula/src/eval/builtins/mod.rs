@@ -303,6 +303,7 @@ const TABLE: &[(&str, Kind)] = &[
     func("dayofweek", Builtin::DateTime(DateTimeFn::DayOfWeek)),
     func("ddb", Builtin::Financial(FinancialFn::Ddb)),
     ("drilldowngrouplevel", Kind::Special),
+    ("evaluateafter", Kind::Marker),
     func("exp", Builtin::Math(MathFn::Exp)),
     func("filter", Builtin::String(StringFn::Filter)),
     func("fix", Builtin::Math(MathFn::Fix)),
