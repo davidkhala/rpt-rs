@@ -144,7 +144,22 @@ impl<'a> Formatter<'a> {
         state: &ResolveState,
         allow_grow: bool,
     ) -> Option<TextPlan> {
-        use crate::resolve::{cond, cond_color, field_text_marked, text_display};
+        use crate::resolve::{
+            cond, cond_alignment, cond_bool, cond_color, cond_font_style, cond_number, cond_string,
+            field_text_marked, text_display,
+        };
+        let apply_cond_font = |f: &mut FontSpec, conds: &[(String, String)]| {
+            if let Some(name) = cond_string(conds, cond::FONT_NAME, ctx).filter(|s| !s.is_empty()) {
+                f.family = name;
+            }
+            if let Some(sz) = cond_number(conds, cond::FONT_SIZE, ctx).filter(|&n| n > 0.0) {
+                f.size_pt = sz as f32;
+            }
+            if let Some((bold, italic)) = cond_font_style(conds, cond::FONT_STYLE, ctx) {
+                f.bold = bold;
+                f.italic = italic;
+            }
+        };
         // Set by the `Field` arm below when the field prints one currency symbol per page; the plan
         // carries it so the emit path can record a fixup without resolving the value again.
         let mut currency = None;
@@ -158,46 +173,50 @@ impl<'a> Formatter<'a> {
             _,
             Option<&[Paragraph]>,
         ) = match &obj.kind {
-            ReportObjectKind::Field(f) => (
-                {
-                    let (text, mark) = field_text_marked(
-                        self.report,
-                        f,
-                        ctx,
-                        state,
-                        &self.locale,
-                        &self.diagnostics,
-                    );
-                    currency = mark;
-                    text
-                },
-                font_of(&f.font_color.font),
-                cond_color(&f.font_color.condition_formulas, cond::FONT_COLOR, ctx)
-                    .unwrap_or(f.font_color.color),
-                ObjectKind::Field,
-                ReadingOrder::LeftToRight,
-                None,
-            ),
-            ReportObjectKind::Text(t) => (
-                text_display(self.report, t, ctx, state, &self.locale, &self.diagnostics),
-                font_of(&t.font_color.font),
-                cond_color(&t.font_color.condition_formulas, cond::FONT_COLOR, ctx)
-                    .unwrap_or(t.font_color.color),
-                ObjectKind::Text,
-                t.reading_order,
-                Some(&t.paragraphs),
-            ),
+            ReportObjectKind::Field(f) => {
+                let (text, mark) =
+                    field_text_marked(self.report, f, ctx, state, &self.locale, &self.diagnostics);
+                currency = mark;
+                let mut fspec = font_of(&f.font_color.font);
+                apply_cond_font(&mut fspec, &f.font_color.condition_formulas);
+                (
+                    text,
+                    fspec,
+                    cond_color(&f.font_color.condition_formulas, cond::FONT_COLOR, ctx)
+                        .unwrap_or(f.font_color.color),
+                    ObjectKind::Field,
+                    ReadingOrder::LeftToRight,
+                    None,
+                )
+            }
+            ReportObjectKind::Text(t) => {
+                let mut fspec = font_of(&t.font_color.font);
+                apply_cond_font(&mut fspec, &t.font_color.condition_formulas);
+                (
+                    text_display(self.report, t, ctx, state, &self.locale, &self.diagnostics),
+                    fspec,
+                    cond_color(&t.font_color.condition_formulas, cond::FONT_COLOR, ctx)
+                        .unwrap_or(t.font_color.color),
+                    ObjectKind::Text,
+                    t.reading_order,
+                    Some(&t.paragraphs),
+                )
+            }
             // A field heading is a static column-label text object: its literal is stored (needing
             // no row), drawn with its own font/color, so it resolves like a text object.
-            ReportObjectKind::FieldHeading(h) => (
-                h.text.clone(),
-                font_of(&h.font_color.font),
-                cond_color(&h.font_color.condition_formulas, cond::FONT_COLOR, ctx)
-                    .unwrap_or(h.font_color.color),
-                ObjectKind::Text,
-                h.reading_order,
-                None,
-            ),
+            ReportObjectKind::FieldHeading(h) => {
+                let mut fspec = font_of(&h.font_color.font);
+                apply_cond_font(&mut fspec, &h.font_color.condition_formulas);
+                (
+                    h.text.clone(),
+                    fspec,
+                    cond_color(&h.font_color.condition_formulas, cond::FONT_COLOR, ctx)
+                        .unwrap_or(h.font_color.color),
+                    ObjectKind::Text,
+                    h.reading_order,
+                    None,
+                )
+            }
             _ => return None,
         };
         // A requested family that can't render some char (e.g. a symbol like ⚠ in an Arial run) is
@@ -230,7 +249,17 @@ impl<'a> Formatter<'a> {
                 );
             }
         }
-        let align = crate::resolved_align(self.report, obj, reading_order);
+        let raw =
+            cond_string(&obj.format.condition_formulas, cond::DISPLAY_STRING, ctx).unwrap_or(raw);
+        let align = cond_alignment(
+            &obj.format.condition_formulas,
+            cond::HORIZONTAL_ALIGNMENT,
+            ctx,
+        )
+        .map(crate::align_of)
+        .unwrap_or_else(|| crate::resolved_align(self.report, obj, reading_order));
+        let can_grow = cond_bool(&obj.format.condition_formulas, cond::ENABLE_CAN_GROW, ctx)
+            .unwrap_or(obj.format.can_grow);
         // Explicit line breaks (a multi-line label like "Numeric\nCode") always split into separate
         // runs so every backend renders them as lines. Can-grow additionally word-wraps each line.
         // Each `\n`-segment is one paragraph, aligned by position with `paragraphs` to pick up its
@@ -280,7 +309,7 @@ impl<'a> Formatter<'a> {
                 spaced = crate::text::SpacedLayout::new(self.text_layout, spacing);
                 &spaced
             };
-            let wrapped: Vec<String> = if obj.format.can_grow && allow_grow {
+            let wrapped: Vec<String> = if can_grow && allow_grow {
                 // The first-line indent narrows where the first line breaks, not just where it sits:
                 // the first line wraps at `avail - first`, the rest at the paragraph's full `avail`.
                 wrap_first_line_indent(wrap_layout, seg, avail as f64, first as f64, &para_font)

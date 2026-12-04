@@ -417,6 +417,18 @@ pub mod cond {
     pub const FORE_COLOR: &str = "Fore_Color";
     /// Font color of a text/field object (`@Font_Color`).
     pub const FONT_COLOR: &str = "Font_Color";
+    /// Font family name of a text/field object (`@Font_Name`).
+    pub const FONT_NAME: &str = "Font_Name";
+    /// Font size in points of a text/field object (`@Font_Size`).
+    pub const FONT_SIZE: &str = "Font_Size";
+    /// Font style constant of a text/field object (`@Font_Style`: 0=Regular, 1=Bold, 2=Italic, 3=BoldItalic).
+    pub const FONT_STYLE: &str = "Font_Style";
+    /// Display string override of an object (`@Display_String`).
+    pub const DISPLAY_STRING: &str = "Display_String";
+    /// Horizontal alignment override of an object (`@Horizontal_Alignment`).
+    pub const HORIZONTAL_ALIGNMENT: &str = "Horizontal_Alignment";
+    /// Conditional `EnableCanGrow` flag of an object (`@Enable_Can_Grow`).
+    pub const ENABLE_CAN_GROW: &str = "Enable_Can_Grow";
     /// Object visibility / suppress flag (`@Object_Visibility`).
     pub const OBJECT_VISIBILITY: &str = "Object_Visibility";
     /// Section visibility / suppress flag (`@Section_Visibility`).
@@ -464,6 +476,70 @@ pub fn cond_bool(
     let ast = parse_cached(body);
     match rpt_formula::eval::eval(&ast.node, ctx).ok()? {
         Value::Bool(b) => Some(b),
+        _ => None,
+    }
+}
+
+/// Evaluate a named conditional-format formula to a string (e.g. `Display_String`, `Font_Name`).
+pub fn cond_string(
+    conditions: &[(String, String)],
+    key: &str,
+    ctx: Option<&DataContext>,
+) -> Option<String> {
+    let ctx = ctx?;
+    let body = conditions.iter().find(|(k, _)| k == key).map(|(_, b)| b)?;
+    let ast = parse_cached(body);
+    match rpt_formula::eval::eval(&ast.node, ctx).ok()? {
+        Value::Str(s) => Some(s),
+        _ => None,
+    }
+}
+
+/// Evaluate a named conditional-format formula to a finite number (e.g. `Font_Size`).
+pub fn cond_number(
+    conditions: &[(String, String)],
+    key: &str,
+    ctx: Option<&DataContext>,
+) -> Option<f64> {
+    let ctx = ctx?;
+    let body = conditions.iter().find(|(k, _)| k == key).map(|(_, b)| b)?;
+    let ast = parse_cached(body);
+    rpt_formula::eval::eval(&ast.node, ctx)
+        .ok()?
+        .as_number()
+        .filter(|n| n.is_finite())
+}
+
+/// Evaluate a `Font_Style` conditional formula (Crystal `crRegular=0`, `crBold=1`, `crItalic=2`,
+/// `crBoldItalic=3`), returning `(bold, italic)`.
+pub fn cond_font_style(
+    conditions: &[(String, String)],
+    key: &str,
+    ctx: Option<&DataContext>,
+) -> Option<(bool, bool)> {
+    let n = cond_number(conditions, key, ctx)? as i64;
+    match n {
+        0 => Some((false, false)),
+        1 => Some((true, false)),
+        2 => Some((false, true)),
+        3 => Some((true, true)),
+        _ => None,
+    }
+}
+
+/// Evaluate a `Horizontal_Alignment` conditional formula (Crystal `crLeftAligned=1`,
+/// `crCenteredHorizontally=2`, `crRightAligned=3`, `crJustified=4`).
+pub fn cond_alignment(
+    conditions: &[(String, String)],
+    key: &str,
+    ctx: Option<&DataContext>,
+) -> Option<rpt_model::Alignment> {
+    let n = cond_number(conditions, key, ctx)? as i64;
+    match n {
+        1 => Some(rpt_model::Alignment::LeftAlign),
+        2 => Some(rpt_model::Alignment::HorizontalCenterAlign),
+        3 => Some(rpt_model::Alignment::RightAlign),
+        4 => Some(rpt_model::Alignment::Justified),
         _ => None,
     }
 }

@@ -615,6 +615,57 @@ fn picture_drawn_into_its_object_box() {
 }
 
 #[test]
+fn extended_object_conditional_formulas_override_display_font_and_alignment() {
+    let mut o = ReportObject::default();
+    o.name = "DynField".into();
+    o.bounds = Rect {
+        left: Twips(0),
+        top: Twips(0),
+        width: Twips(3000),
+        height: Twips(300),
+    };
+    o.format.condition_formulas = vec![
+        ("Display_String".into(), r#""OVERRIDDEN""#.into()),
+        ("Horizontal_Alignment".into(), "3".into()), // RightAlign
+    ];
+    o.kind = ReportObjectKind::Field(Box::new(FieldObject {
+        data_source: "{t.n}".into(),
+        ref_kind: FieldRefKind::DatabaseField,
+        font_color: rpt_model::FontColor {
+            font: rpt_model::Font {
+                name: "Arial".into(),
+                size_pt: 9.0,
+                weight: 400,
+                ..Default::default()
+            },
+            condition_formulas: vec![
+                ("Font_Name".into(), r#""Georgia""#.into()),
+                ("Font_Size".into(), "14".into()),
+                ("Font_Style".into(), "3".into()), // Bold + Italic
+            ],
+            ..Default::default()
+        },
+        ..Default::default()
+    }));
+
+    let mut report = tiny_report(15840);
+    report.report_definition.areas[1].sections[0].objects = vec![o];
+    let doc = rendered(&report, &numeric_rows(1));
+    let run = doc.pages[0]
+        .ops
+        .iter()
+        .find_map(|op| match op {
+            DrawOp::Text(t) if t.text == "OVERRIDDEN" => Some(t),
+            _ => None,
+        })
+        .expect("Display_String override run");
+    assert_eq!(run.font.family, "Georgia");
+    assert!((run.font.size_pt - 14.0).abs() < 0.01);
+    assert!(run.font.bold && run.font.italic);
+    assert_eq!(run.align, rpt_pages::TextAlign::Right);
+}
+
+#[test]
 fn group_footers_pair_to_header_levels_by_name_not_position() {
     // Header levels (outermost first): region → level 0, order_date → level 1.
     let header_keys = ["nameHeader".to_string(), "orderdateHeader".to_string()]
