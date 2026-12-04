@@ -371,12 +371,13 @@ fn sql_date_literal(d: &Date, dialect: Dialect) -> String {
     let text = format!("{:04}-{:02}-{:02}", d.year, d.month, d.day);
     match dialect {
         Dialect::MsSql => format!("CAST('{text}' AS date)"),
+        Dialect::Sqlite => format!("'{text}'"),
         _ => format!("DATE '{text}'"),
     }
 }
 
-/// A SQL typed timestamp literal: `TIMESTAMP 'yyyy-mm-dd hh:mm:ss'`, or `CAST('…' AS datetime2(0))` on SQL
-/// Server.
+/// A SQL typed timestamp literal: `TIMESTAMP 'yyyy-mm-dd hh:mm:ss'`, `CAST('…' AS datetime2(0))`
+/// on SQL Server, or an ISO-8601 string literal on SQLite.
 fn sql_timestamp_literal(d: &Date, t: &Time, dialect: Dialect) -> String {
     let text = format!(
         "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
@@ -384,15 +385,18 @@ fn sql_timestamp_literal(d: &Date, t: &Time, dialect: Dialect) -> String {
     );
     match dialect {
         Dialect::MsSql => format!("CAST('{text}' AS datetime2(0))"),
+        Dialect::Sqlite => format!("'{text}'"),
         _ => format!("TIMESTAMP '{text}'"),
     }
 }
 
-/// A SQL typed time literal: `TIME 'hh:mm:ss'`, or `CAST('hh:mm:ss' AS time(0))` on SQL Server.
+/// A SQL typed time literal: `TIME 'hh:mm:ss'`, `CAST('hh:mm:ss' AS time(0))` on SQL Server, or
+/// an ISO-8601 string literal on SQLite.
 fn sql_time_literal(t: &Time, dialect: Dialect) -> String {
     let text = format!("{:02}:{:02}:{:02}", t.hour, t.minute, t.second);
     match dialect {
         Dialect::MsSql => format!("CAST('{text}' AS time(0))"),
+        Dialect::Sqlite => format!("'{text}'"),
         _ => format!("TIME '{text}'"),
     }
 }
@@ -652,6 +656,31 @@ mod tests {
             p.where_sql.as_deref(),
             Some("[orders].[amount] >= CAST('2024-01-31' AS date) AND [orders].[status] = 1 AND [orders].[status] = N'Ærlig'")
         );
+    }
+
+    #[test]
+    fn sqlite_uses_iso_string_temporal_literals() {
+        let params = vec![
+            ("d".to_string(), Value::Date(Date::new(2024, 1, 31))),
+            (
+                "dt".to_string(),
+                Value::DateTime(Date::new(2024, 1, 31), Time::new(8, 30, 0)),
+            ),
+            ("t".to_string(), Value::Time(Time::new(8, 30, 0))),
+        ];
+        let p = push_down_selection_for(
+            "{orders.amount} >= {?d} and {orders.amount} < {?dt} and {orders.status} = {?t}",
+            &cols(),
+            &params,
+            Dialect::Sqlite,
+        );
+        assert_eq!(
+            p.where_sql.as_deref(),
+            Some(
+                r#""orders"."amount" >= '2024-01-31' AND "orders"."amount" < '2024-01-31 08:30:00' AND "orders"."status" = '08:30:00'"#
+            )
+        );
+        assert!(p.not_pushed.is_empty());
     }
 
     #[test]

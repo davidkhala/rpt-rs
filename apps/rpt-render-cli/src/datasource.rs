@@ -961,13 +961,13 @@ mod tests {
             }],
             ..Default::default()
         };
-        let without = build_query_full(&database, &[], None, &[], Dialect::Sqlite).unwrap();
+        let without = build_query_full(&database, &[], None, &[], Dialect::Mysql).unwrap();
         let with = build_query_full(
             &database,
             &[],
             Some("{countries.id} > 1"),
             &[],
-            Dialect::Sqlite,
+            Dialect::Mysql,
         )
         .unwrap();
 
