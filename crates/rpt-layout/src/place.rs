@@ -6,8 +6,8 @@
 
 use crate::resolve::cond;
 use crate::{
-    browser_renderable, emf, push_diag, translate_op, EmptyRows, Formatter, SubreportChunk,
-    SubreportRender, TextPlan,
+    browser_renderable, emf, push_diag, translate_link, translate_op, EmptyRows, Formatter,
+    SubreportChunk, SubreportRender, TextPlan,
 };
 use rpt_data::{
     compile_formulas, compile_formulas_at, normalize_param_name, DataContext, FieldFilter,
@@ -16,13 +16,13 @@ use rpt_data::{
 use rpt_formula::eval::Value;
 use rpt_formula::token::strip_braces;
 use rpt_model::{
-    BlobFieldObject, BoxShape, Color, FieldObject, FieldRefKind, ImageFormat, LineShape,
-    LineStyle as RptLineStyle, PictureObject, Rect, ReportObject, ReportObjectKind, Section,
-    SubreportObject, Twips, VerticalAlignment,
+    BlobFieldObject, BoxShape, Color, FieldObject, FieldRefKind, HyperlinkType, ImageFormat,
+    LineShape, LineStyle as RptLineStyle, PictureObject, Rect, ReportObject, ReportObjectKind,
+    Section, SubreportObject, Twips, VerticalAlignment,
 };
 use rpt_pages::{
-    Diagnostic, DiagnosticKind, DrawOp, ImageFit, ImageOp, LineOp, LineStyle, ObjectKind,
-    ObjectRef, RectOp, Stroke, TextRun,
+    Diagnostic, DiagnosticKind, DrawOp, ImageFit, ImageOp, LineOp, LineStyle, LinkAnnotation,
+    ObjectKind, ObjectRef, RectOp, Stroke, TextRun,
 };
 
 /// The engine's default thin rule width (a hairline, ~0.7px at 96dpi) — used for object borders,
@@ -272,11 +272,13 @@ impl Formatter<'_> {
             // and unlinked subreports still fall back to a placeholder box carrying identity.
             ReportObjectKind::Chart(c) => {
                 let rect = self.page_rect(&obj.bounds, origin_y);
-                self.emit_chart(c, rect, section_name, obj)
+                self.emit_chart(c, rect, section_name, obj);
+                self.push_object_link(obj, rect, None, &at, ObjectKind::Chart);
             }
             ReportObjectKind::CrossTab(ct) => {
                 let rect = self.page_rect(&obj.bounds, origin_y);
-                self.emit_crosstab(ct, rect, section_name, obj, crosstab)
+                self.emit_crosstab(ct, rect, section_name, obj, crosstab);
+                self.push_object_link(obj, rect, None, &at, ObjectKind::CrossTab);
             }
             ReportObjectKind::Subreport(sr) => {
                 let rect = self.page_rect(&obj.bounds, origin_y);
@@ -419,6 +421,26 @@ impl Formatter<'_> {
             }
         }
         self.push_border(obj, rect, at.section_name, at.instance);
+        let link_rect = if let Some(plan) = plan {
+            if obj.format.text_rotation.degrees() % 180 != 90 && obj.format.can_grow {
+                let total_h: i32 = plan.lines.iter().map(|l| l.line_height.0).sum();
+                Rect {
+                    height: Twips(rect.height.0.max(total_h)),
+                    ..rect
+                }
+            } else {
+                rect
+            }
+        } else {
+            rect
+        };
+        self.push_object_link(
+            obj,
+            link_rect,
+            plan,
+            at,
+            plan.map_or(ObjectKind::Text, |p| p.kind),
+        );
     }
 
     /// Draw a box shape: its fill/border rect (resolving the per-row conditional-format formulas
@@ -482,6 +504,7 @@ impl Formatter<'_> {
         if obj.border.has_drop_shadow {
             self.push_drop_shadow(rect, border_color, at.section_name, &obj.name, at.instance);
         }
+        self.push_object_link(obj, rect, None, at, ObjectKind::Box);
     }
 
     /// Draw a line shape: its endpoints from the object rect (extended to its end section for a
@@ -620,6 +643,7 @@ impl Formatter<'_> {
                 source: at.src(obj, ObjectKind::Image),
             }));
         }
+        self.push_object_link(obj, rect, None, at, ObjectKind::Image);
     }
 
     /// Place a blob (database image) field: resolve the bound field from the current row, decode it to
@@ -666,6 +690,7 @@ impl Formatter<'_> {
                 }));
             }
         }
+        self.push_object_link(obj, rect, None, at, ObjectKind::Image);
     }
 
     /// Format every non-suppressed, non-on-demand subreport in `section` exactly once, returning a
@@ -789,6 +814,18 @@ impl Formatter<'_> {
             self.merge_currency_fixup(chunk, i, placement);
             self.push_op(moved);
         }
+        for link in &chunk.links {
+            if let Some(limit) = clip_below {
+                if link.bounds.top.0 >= limit {
+                    continue;
+                }
+            }
+            let moved = translate_link(link, dx, dy, id_offset);
+            if let Some(inst) = moved.source.as_ref().and_then(|s| s.instance) {
+                max_instance = Some(max_instance.map_or(inst, |m| m.max(inst)));
+            }
+            self.cur.push_link(moved);
+        }
         // Advance past the merged subreport ids so the parent's next placement id is unique.
         if let Some(m) = max_instance {
             self.next_instance_id = m + 1;
@@ -882,6 +919,17 @@ impl Formatter<'_> {
                     }
                     self.merge_currency_fixup(chunk, i, placement);
                     self.push_op(moved);
+                }
+                for link in &chunk.links {
+                    let top = link.bounds.top.0;
+                    if top < y_lo || top >= y_break {
+                        continue;
+                    }
+                    let moved = translate_link(link, dx, dy, id_offset);
+                    if let Some(inst) = moved.source.as_ref().and_then(|s| s.instance) {
+                        max_instance = Some(max_instance.map_or(inst, |m| m.max(inst)));
+                    }
+                    self.cur.push_link(moved);
                 }
                 let slice_start = y_lo;
                 y_lo = y_break;
@@ -1027,6 +1075,7 @@ impl Formatter<'_> {
             .enumerate()
             .map(|(pi, page)| {
                 let ops: Vec<DrawOp> = page.ops.clone();
+                let links: Vec<LinkAnnotation> = page.links.clone();
                 // Height = the maximum of the formatted vertical cursor (preserving trailing
                 // unsuppressed bands such as empty ReportHeader/ReportFooter sections), the deepest
                 // op bottom, and the design-time box height (so the band never shrinks).
@@ -1052,6 +1101,7 @@ impl Formatter<'_> {
                     .collect();
                 SubreportChunk {
                     ops,
+                    links,
                     height,
                     currency,
                 }
@@ -1423,6 +1473,37 @@ impl Formatter<'_> {
             _ => rect,
         }
     }
+
+    /// Emit a [`LinkAnnotation`] for `obj` if it carries an external hyperlink whose URI resolves
+    /// to a clickable target and whose rectangle has positive area.
+    fn push_object_link(
+        &mut self,
+        obj: &ReportObject,
+        rect: Rect,
+        plan: Option<&TextPlan>,
+        at: &Placement,
+        kind: ObjectKind,
+    ) {
+        if rect.width.0 <= 0 || rect.height.0 <= 0 {
+            return;
+        }
+        let Some(uri) = resolve_hyperlink_uri(obj, plan) else {
+            return;
+        };
+        let alt_text = obj
+            .format
+            .tooltip_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        self.cur.push_link(LinkAnnotation {
+            bounds: rect,
+            uri,
+            alt_text,
+            source: at.src(obj, kind),
+        });
+    }
 }
 
 /// The page rect for wrapped line `index` of a quarter-turn-rotated text object. The text flows along
@@ -1525,6 +1606,76 @@ fn stroke_of(style: RptLineStyle, color: Color, thickness: Twips) -> Option<Stro
         width: Twips(thickness.0.max(HAIRLINE_W.0)),
         style: s,
     })
+}
+
+/// True if `s` begins with a `scheme://` or `mailto:` URI scheme (case-insensitive ASCII).
+fn has_uri_scheme(s: &str) -> bool {
+    ["http://", "https://", "mailto:", "ftp://"]
+        .iter()
+        .any(|scheme| {
+            s.as_bytes()
+                .get(..scheme.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme.as_bytes()))
+        })
+}
+
+/// True if `s` already begins with `mailto:` (case-insensitive ASCII).
+fn has_mailto_prefix(s: &str) -> bool {
+    s.as_bytes()
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"mailto:"))
+}
+
+/// Resolve an object's stored [`HyperlinkType`] and target text (plus the formatted field text for
+/// [`HyperlinkType::CurrentWebsiteField`]) into a clickable external URI, or `None` when the link
+/// is unset, empty, a non-URI bare file path, or a report-internal navigation type.
+fn resolve_hyperlink_uri(obj: &ReportObject, plan: Option<&TextPlan>) -> Option<String> {
+    let h = obj.format.hyperlink.as_ref()?;
+    match h.kind {
+        HyperlinkType::Website => {
+            let t = h.text.trim();
+            (!t.is_empty()).then(|| t.to_owned())
+        }
+        HyperlinkType::AnEMailAddress => {
+            let t = h.text.trim();
+            if t.is_empty() {
+                None
+            } else if has_mailto_prefix(t) {
+                Some(t.to_owned())
+            } else {
+                Some(format!("mailto:{t}"))
+            }
+        }
+        HyperlinkType::Html => {
+            let t = h.text.trim();
+            (!t.is_empty() && has_uri_scheme(t)).then(|| t.to_owned())
+        }
+        HyperlinkType::CurrentWebsiteField => {
+            let resolved = plan
+                .map(|p| {
+                    p.lines
+                        .iter()
+                        .map(|l| l.text.trim())
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| h.text.trim().to_owned());
+            let t = resolved.trim();
+            if t.is_empty() {
+                None
+            } else if t.contains('@') && !t.contains("://") && !has_mailto_prefix(t) {
+                Some(format!("mailto:{t}"))
+            } else {
+                Some(t.to_owned())
+            }
+        }
+        HyperlinkType::NoHyperlink
+        | HyperlinkType::ReportPartDrilldown
+        | HyperlinkType::AnotherReportObject
+        | HyperlinkType::Other(_) => None,
+    }
 }
 
 /// Decode a blob field's resolved value into image bytes + sniffed format, when it is a

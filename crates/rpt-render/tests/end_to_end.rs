@@ -21,3 +21,62 @@ fn worrall_renders_end_to_end() {
     let json = doc.pages[0].to_normalized_json();
     assert!(json.contains("\"ops\""));
 }
+
+#[test]
+fn pdf_hyperlink_annotations_match_crystal_fixtures() {
+    use rpt_render::ReportDocument;
+    use rpt_test_support::pdf::structure;
+
+    let render_pdf = |rel: &str| {
+        let doc = ReportDocument::load(fixture(rel)).expect("load fixture");
+        doc.to_pdf()
+    };
+
+    // synthetic/hyperlink.rpt -> 1 Website link to https://google.com.
+    let simple = structure(&render_pdf(
+        "tests/fixtures/reports/synthetic/hyperlink.rpt",
+    ));
+    assert_eq!(simple.pages[0].links.len(), 1);
+    assert_eq!(simple.pages[0].links[0].uri, "https://google.com");
+
+    // synthetic/text_rotation_hyperlink.rpt -> 3 Website links on page 1.
+    let rotated = structure(&render_pdf(
+        "tests/fixtures/reports/synthetic/text_rotation_hyperlink.rpt",
+    ));
+    let uris: Vec<&str> = rotated.pages[0]
+        .links
+        .iter()
+        .map(|l| l.uri.as_str())
+        .collect();
+    assert_eq!(
+        uris,
+        vec![
+            "https://a.example",
+            "https://example.com/a/much/longer/target/path",
+            "https://example.org/plain",
+        ]
+    );
+
+    // benbrahim777/Bottom5USA.rpt -> 1 picture hyperlink matching Crystal SP40's rect.
+    let bottom5 = structure(&render_pdf(
+        "tests/fixtures/reports/benbrahim777/Bottom5USA.rpt",
+    ));
+    assert_eq!(bottom5.pages[0].links.len(), 1);
+    let link = &bottom5.pages[0].links[0];
+    assert_eq!(link.uri, "http://www.businessobjects.com");
+    assert!((link.rect[0] - 465.75).abs() < 1.0, "{:?}", link.rect);
+    assert!((link.rect[1] - 743.6).abs() < 1.0, "{:?}", link.rect);
+    assert!((link.rect[2] - 578.25).abs() < 1.0, "{:?}", link.rect);
+    assert!((link.rect[3] - 774.0).abs() < 1.0, "{:?}", link.rect);
+
+    // Big Cells.rpt carries an Html link to a bare filename ("...Lesson 1.html") which Crystal
+    // omits from PDF; SportsTeams.rpt has an empty Website link which is also skipped.
+    let big_cells = structure(&render_pdf(
+        "tests/fixtures/reports/benbrahim777/Big Cells.rpt",
+    ));
+    assert!(big_cells.pages.iter().all(|p| p.links.is_empty()));
+    let sports = structure(&render_pdf(
+        "tests/fixtures/reports/worrall/SportsTeams.rpt",
+    ));
+    assert!(sports.pages.iter().all(|p| p.links.is_empty()));
+}

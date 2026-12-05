@@ -547,6 +547,32 @@ impl DrawOp {
     }
 }
 
+/// A clickable external hyperlink region on a formatted [`Page`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkAnnotation {
+    /// The clickable rectangle in twips (printable-relative, top-left origin).
+    pub bounds: Rect,
+    /// The resolved target URI (e.g. `https://example.com` or `mailto:user@example.com`).
+    pub uri: String,
+    /// Optional accessible description / tooltip text (e.g. from `ObjectFormat::tooltip_text`),
+    /// written as `/Contents` in PDF annotations (falling back to `uri` when absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alt_text: Option<String>,
+    /// The report object this link was formatted from, if known (carries `instance` so tagged
+    /// backends can bind the annotation to the matching structure node).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<ObjectRef>,
+}
+
+impl LinkAnnotation {
+    /// A copy of this link with `bounds` shifted by `(dx, dy)` twips.
+    pub fn translate(&self, dx: i32, dy: i32) -> LinkAnnotation {
+        let mut link = self.clone();
+        link.bounds = link.bounds.translate(dx, dy);
+        link
+    }
+}
+
 /// Page dimensions in twips (the paper box the layout engine filled).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
 pub struct PageSize {
@@ -571,6 +597,10 @@ pub struct Page {
     pub origin: Point,
     /// The page's draw-ops in paint order (earlier ops are painted first, under later ones).
     pub ops: Vec<DrawOp>,
+    /// Clickable hyperlink regions on this page (printable-relative twips). Empty for pages without
+    /// hyperlinks; omitted from JSON when empty to preserve additive-stable baselines.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<LinkAnnotation>,
 }
 
 impl Page {
@@ -581,12 +611,18 @@ impl Page {
             size,
             origin: Point::default(),
             ops: Vec::new(),
+            links: Vec::new(),
         }
     }
 
     /// Append a draw-op to the top of the paint order.
     pub fn push(&mut self, op: DrawOp) {
         self.ops.push(op);
+    }
+
+    /// Append a clickable hyperlink region to this page.
+    pub fn push_link(&mut self, link: LinkAnnotation) {
+        self.links.push(link);
     }
 
     /// Append many draw-ops to the top of the paint order, in iteration order.
@@ -1191,5 +1227,38 @@ mod tests {
         );
         let back: PagedDocument = serde_json::from_str(&text).unwrap();
         assert_eq!(back, doc);
+    }
+
+    #[test]
+    fn page_links_are_absent_when_empty_and_round_trip_otherwise() {
+        let empty_json = r#"{"number":1,"size":{"width":12240,"height":15840},"ops":[]}"#;
+        let mut page: Page = serde_json::from_str(empty_json).unwrap();
+        assert!(page.links.is_empty());
+        assert!(!page.to_normalized_json().contains("\"links\""));
+
+        let link = LinkAnnotation {
+            bounds: Rect {
+                left: Twips(100),
+                top: Twips(200),
+                width: Twips(1500),
+                height: Twips(300),
+            },
+            uri: "https://example.com".to_string(),
+            alt_text: Some("Example site".to_string()),
+            source: Some(
+                ObjectRef::new("Details", ObjectKind::Text)
+                    .named("Text1")
+                    .with_instance(3),
+            ),
+        };
+        let translated = link.translate(50, -25);
+        assert_eq!(translated.bounds.left, Twips(150));
+        assert_eq!(translated.bounds.top, Twips(175));
+
+        page.push_link(link);
+        let json = page.to_normalized_json();
+        assert!(json.contains("\"links\""));
+        let back: Page = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, page);
     }
 }

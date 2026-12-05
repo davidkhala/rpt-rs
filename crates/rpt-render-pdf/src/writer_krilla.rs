@@ -14,16 +14,18 @@ use crate::tagging::{self, ArtifactKind, UnitKind};
 use crate::{ArtifactRole, Conformance, PdfError, PdfOptions, Timestamp};
 use rpt_model::{Color, Rect, Twips};
 use rpt_pages::{
-    DrawOp, EllipseOp, FontSpec, ImageAsset, ImageFit, ImageOp, LineOp, Page, PageSize, PolygonOp,
-    RectOp, SectionInfo, TextAlign, TextRun,
+    DrawOp, EllipseOp, FontSpec, ImageAsset, ImageFit, ImageOp, LineOp, LinkAnnotation, ObjectRef,
+    Page, PageSize, PolygonOp, RectOp, SectionInfo, TextAlign, TextRun,
 };
 use rpt_text::{FontDb, FontSource};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
+use krilla::action::{Action, LinkAction};
+use krilla::annotation::{Annotation, LinkAnnotation as KrillaLinkAnnotation, Target};
 use krilla::configure::{Accessibility, Archival, ConfigurationBuilder, ValidationError};
 use krilla::error::KrillaError;
-use krilla::geom::{PathBuilder, Point, Size, Transform};
+use krilla::geom::{PathBuilder, Point, Rect as KrillaRect, Size, Transform};
 use krilla::image::Image;
 use krilla::metadata::{DateTime, Metadata};
 use krilla::outline::Outline;
@@ -183,6 +185,9 @@ fn unmet_requirement(err: &ValidationError) -> String {
         }
         ValidationError::MissingAltText(_) => {
             "a figure has no alternate text describing it".to_string()
+        }
+        ValidationError::MissingAnnotationAltText(_) => {
+            "a link annotation has no alternate text describing it".to_string()
         }
         ValidationError::NoDocumentTitle => "the document has no title".to_string(),
         ValidationError::NoDocumentLanguage => {
@@ -406,26 +411,59 @@ fn render_with_fonts(
             images: &mut images,
             interpolate,
         };
-        if tagged {
-            tag_and_draw(
+        let band_nodes = if tagged {
+            Some(tag_and_draw(
                 &mut surface,
                 &mut ctx,
                 page,
                 opts,
                 &roles,
-                &mut tree,
                 &mut missing_alt,
-            );
+            ))
         } else {
             for op in &page.ops {
                 draw_op(&mut surface, &mut ctx, op);
             }
-        }
+            None
+        };
 
         if shifted {
             surface.pop();
         }
         surface.finish();
+
+        if let Some(mut bands) = band_nodes {
+            let mut standalone_links = Vec::new();
+            for link in &page.links {
+                if let Some(annot) = make_link_annotation(link, ox, oy) {
+                    let annot_id = kpage.add_tagged_annotation(annot);
+                    attach_tagged_link(
+                        &mut bands,
+                        &mut standalone_links,
+                        link.source.as_ref(),
+                        annot_id,
+                    );
+                }
+            }
+            for nodes in bands {
+                let mut group = TagGroup::new(TagKind::from(Tag::Div));
+                for (_, node) in nodes {
+                    group.push(node);
+                }
+                if !group.children.is_empty() {
+                    tree.push(group);
+                }
+            }
+            for link_group in standalone_links {
+                tree.push(link_group);
+            }
+        } else {
+            for link in &page.links {
+                if let Some(annot) = make_link_annotation(link, ox, oy) {
+                    kpage.add_annotation(annot);
+                }
+            }
+        }
         kpage.finish();
     }
 
@@ -474,29 +512,32 @@ fn draw_op(surface: &mut Surface, ctx: &mut DrawCtx, op: &DrawOp) {
     }
 }
 
-/// Draw a page's ops with each run wrapped in the content tag its meaning calls for, appending the
-/// page's `Sect` groups to the document tag tree.
+/// Draw a page's ops with each run wrapped in the content tag its meaning calls for, returning the
+/// per-band tagged nodes (paired with their originating [`ObjectRef`] for link association) in
+/// reading order.
 ///
-/// Drawing stays in paint order — it decides what covers what — while the tree's children are sorted
-/// into reading order, which is the whole point of the tree being a separate structure.
-#[allow(clippy::too_many_arguments)]
+/// Drawing stays in paint order — it decides what covers what — while the returned nodes are
+/// collected in the band's reading order, which is the whole point of the tree being a separate
+/// structure.
 fn tag_and_draw(
     surface: &mut Surface,
     ctx: &mut DrawCtx,
     page: &Page,
     opts: &PdfOptions,
     roles: &BTreeMap<String, ArtifactRole>,
-    tree: &mut TagTree,
     missing_alt: &mut BTreeSet<String>,
-) {
+) -> Vec<Vec<(Option<ObjectRef>, Node)>> {
     let lang = opts.semantics.language.as_deref();
+    let mut band_nodes = Vec::new();
     for band in tagging::plan(page, roles, &opts.semantics) {
         // Drawn in paint order, one node per non-artifact unit; the nodes are then collected in the
         // band's reading order, which is why the tree exists separately from the marks.
-        let mut nodes: Vec<Option<Node>> = Vec::with_capacity(band.units.len());
+        let mut nodes: Vec<Option<(Option<ObjectRef>, Node)>> =
+            Vec::with_capacity(band.units.len());
         for unit in &band.units {
             let ops = &page.ops[unit.ops.clone()];
-            nodes.push(match &unit.kind {
+            let source = ops.first().and_then(|op| op.source().cloned());
+            let node = match &unit.kind {
                 UnitKind::Paragraph => Some(draw_paragraph(surface, ctx, ops, lang)),
                 UnitKind::Figure { object, alt } => {
                     if alt.is_none() {
@@ -508,19 +549,90 @@ fn tag_and_draw(
                     draw_artifact(surface, ctx, ops, *kind);
                     None
                 }
-            });
+            };
+            nodes.push(node.map(|n| (source, n)));
         }
         // A band of nothing but rules and backgrounds contributes no logical structure.
-        let mut group = TagGroup::new(TagKind::from(Tag::Div));
+        let mut ordered = Vec::new();
         for index in band.reading_order() {
-            if let Some(node) = nodes[index].take() {
-                group.push(node);
+            if let Some(entry) = nodes[index].take() {
+                ordered.push(entry);
             }
         }
-        if !group.children.is_empty() {
-            tree.push(group);
+        if !ordered.is_empty() {
+            band_nodes.push(ordered);
         }
     }
+    band_nodes
+}
+
+/// Build a krilla URI [`Annotation`] for `link` in physical page coordinates (shifted by the page
+/// margin `(ox, oy)`), or `None` when the link rectangle has non-positive area.
+fn make_link_annotation(link: &LinkAnnotation, ox: f32, oy: f32) -> Option<Annotation> {
+    let x = ox + pt(link.bounds.left.0) as f32;
+    let y = oy + pt(link.bounds.top.0) as f32;
+    let w = pt(link.bounds.width.0) as f32;
+    let h = pt(link.bounds.height.0) as f32;
+    let rect = KrillaRect::from_xywh(x, y, w, h)?;
+    let target = Target::Action(Action::Link(LinkAction::new(link.uri.clone())));
+    let alt = link
+        .alt_text
+        .clone()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| link.uri.clone());
+    Some(Annotation::new_link(
+        KrillaLinkAnnotation::new(rect, target),
+        Some(alt),
+    ))
+}
+
+/// Whether a [`LinkAnnotation`]'s source refers to the same placed report object as a tagged
+/// structure unit.
+fn same_link_target(link_src: &ObjectRef, unit_src: &ObjectRef) -> bool {
+    link_src.section == unit_src.section
+        && link_src.object_name == unit_src.object_name
+        && if link_src.instance.is_some() || unit_src.instance.is_some() {
+            link_src.instance == unit_src.instance
+        } else {
+            link_src.kind == unit_src.kind
+        }
+}
+
+/// Attach a tagged annotation leaf `annot_id` to the structure node of the report object it came
+/// from, or emit a standalone `Link` tag group when the object sits in an artifact/link-only run.
+fn attach_tagged_link(
+    bands: &mut [Vec<(Option<ObjectRef>, Node)>],
+    standalone_links: &mut Vec<TagGroup>,
+    source: Option<&ObjectRef>,
+    annot_id: krilla::tagging::Identifier,
+) {
+    if let Some(link_src) = source {
+        for band in bands.iter_mut() {
+            for (unit_src, node) in band.iter_mut() {
+                if unit_src
+                    .as_ref()
+                    .is_some_and(|u| same_link_target(link_src, u))
+                {
+                    if let Node::Group(existing) = node {
+                        if matches!(existing.tag, TagKind::Link(_)) {
+                            existing.push(Node::Leaf(annot_id));
+                            return;
+                        }
+                    }
+                    let placeholder = Node::Leaf(annot_id);
+                    let prev = std::mem::replace(node, placeholder);
+                    let mut wrapper = TagGroup::new(TagKind::from(Tag::Link));
+                    wrapper.push(Node::Leaf(annot_id));
+                    wrapper.push(prev);
+                    *node = Node::Group(wrapper);
+                    return;
+                }
+            }
+        }
+    }
+    let mut group = TagGroup::new(TagKind::from(Tag::Link));
+    group.push(Node::Leaf(annot_id));
+    standalone_links.push(group);
 }
 
 /// Draw one placed text object: each wrapped line is its own `Span` — krilla asks a span hold at most

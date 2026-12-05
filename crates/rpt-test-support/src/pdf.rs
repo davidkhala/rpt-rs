@@ -99,6 +99,7 @@ pub fn structure(pdf: &[u8]) -> PdfStructure {
                     .filter_map(|n| n.parse().ok())
                     .collect(),
                 images: page_images(&objs, resources),
+                links: page_links(&objs, page),
                 fonts,
                 shows,
             }
@@ -130,6 +131,15 @@ impl PdfStructure {
     }
 }
 
+/// A `/Subtype /Link` URI annotation attached to a page.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PdfLink {
+    /// Target URI carried by the `/A` `/URI` action.
+    pub uri: String,
+    /// Physical PDF `/Rect` `[llx, lly, urx, ury]` in points (y-up origin).
+    pub rect: [f64; 4],
+}
+
 /// One page: its media box, the resources it binds, and the text it shows.
 #[derive(Debug, Clone, Default)]
 pub struct PdfPage {
@@ -141,6 +151,8 @@ pub struct PdfPage {
     pub images: BTreeMap<String, PdfImage>,
     /// The content stream's text-showing operators, in paint order.
     pub shows: Vec<PdfTextShow>,
+    /// URI link annotations on this page (`/Annots` with `/Subtype /Link`).
+    pub links: Vec<PdfLink>,
 }
 
 /// A font as the content stream sees it: the face it draws with, the widths it declares for its
@@ -494,6 +506,74 @@ fn page_images(objs: &BTreeMap<u32, Object<'_>>, resources: &str) -> BTreeMap<St
         );
     }
     out
+}
+
+/// Read a page's `/Subtype /Link` annotations whose `/A` dictionary holds a `/URI` action.
+fn page_links(objs: &BTreeMap<u32, Object<'_>>, page: &Object<'_>) -> Vec<PdfLink> {
+    let Some(annots) = array_value(objs, page.dict, "Annots") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for num in refs_in(&annots) {
+        let Some(annot) = objs.get(&num) else {
+            continue;
+        };
+        if dict_name(annot.dict, "Subtype") != Some("Link") {
+            continue;
+        }
+        let rect: Vec<f64> = dict_array(annot.dict, "Rect")
+            .unwrap_or("")
+            .split_whitespace()
+            .filter_map(|n| n.parse().ok())
+            .collect();
+        if rect.len() != 4 {
+            continue;
+        }
+        let Some(action) = dict_ref(annot.dict, "A")
+            .and_then(|n| objs.get(&n))
+            .map(|o| o.dict)
+            .or_else(|| nested_dict(annot.dict, "A"))
+        else {
+            continue;
+        };
+        if let Some(uri) = parse_uri_action(action) {
+            out.push(PdfLink {
+                uri,
+                rect: [rect[0], rect[1], rect[2], rect[3]],
+            });
+        }
+    }
+    out
+}
+
+/// Extract the target string from a PDF action dictionary when `/S` is `/URI` and `/URI` carries a
+/// string operand, regardless of key order (using `Lexer` avoids confusing `/S /URI` with `/URI (…)`).
+fn parse_uri_action(action: &str) -> Option<String> {
+    let mut lex = Lexer {
+        s: action.as_bytes(),
+        i: 0,
+    };
+    let mut is_uri_subtype = false;
+    let mut uri: Option<String> = None;
+    let mut prev_key: Option<String> = None;
+    while let Some(tok) = lex.next_token() {
+        let Token::Operand(op) = tok else {
+            prev_key = None;
+            continue;
+        };
+        if let Some(key) = prev_key.take() {
+            match (key.as_str(), op) {
+                ("S", Operand::Name(name)) => is_uri_subtype = name == "URI",
+                ("URI", Operand::Str(bytes)) => {
+                    uri = Some(String::from_utf8_lossy(&bytes).into_owned());
+                }
+                _ => {}
+            }
+        } else if let Operand::Name(name) = op {
+            prev_key = Some(name);
+        }
+    }
+    is_uri_subtype.then_some(uri).flatten()
 }
 
 /// Parse a `/ToUnicode` CMap's `bfchar`/`bfrange` sections into `glyph code → text`.

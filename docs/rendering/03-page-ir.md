@@ -6,9 +6,11 @@ bytes an `Image` op references by id (see below), and `sections` maps each `Obje
 The band is `rpt_model::AreaSectionKind`, resolved from the *area* (its kind and `group_level` are authoritative; the
 section name is user-renameable). Subreport section names are not namespaced when their ops are merged, so a name the
 parent and a subreport disagree about is **dropped** rather than guessed — and a consumer that finds no entry must treat
-the content as document content, never as furniture. A `Page` is `{ number, size, origin, ops }` where each
-`DrawOp` is a `Rect`, `Ellipse`, `Line`, `Text`, `Polygon`, or `Image` primitive in **twips** (1/1440 inch). The IR is
-`serde`-serializable so it can be frozen for tests and diffed independently of any backend.
+the content as document content, never as furniture. A `Page` is `{ number, size, origin, ops, links }` where each
+`DrawOp` is a `Rect`, `Ellipse`, `Line`, `Text`, `Polygon`, or `Image` primitive in **twips** (1/1440 inch), and
+`links` (omitted from JSON when empty) holds clickable external [`LinkAnnotation`] regions emitted by the PDF backend as
+URI link annotations (and `/Link` structure tags when tagging is enabled). The IR is `serde`-serializable so it can be
+frozen for tests and diffed independently of any backend.
 
 An `Ellipse` is an axis-aligned ellipse inscribed in its `bounds` (exact round pie centres / bubble markers, which a
 `Polygon` can only approximate). A `TextRun` carries a `rotation` (degrees CCW about the run's top-left; `0.0` =

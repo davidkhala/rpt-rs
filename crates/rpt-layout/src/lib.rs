@@ -54,8 +54,8 @@ use rpt_model::{
     ReadingOrder, Report, ReportObject, ReportObjectKind, Section, Twips,
 };
 use rpt_pages::{
-    Diagnostic, DrawOp, FontSpec, ImageAsset, ObjectKind, Page, PageCheckpoint, PageSize,
-    PagedDocument, Point, TextAlign,
+    Diagnostic, DrawOp, FontSpec, ImageAsset, LinkAnnotation, ObjectKind, Page, PageCheckpoint,
+    PageSize, PagedDocument, Point, TextAlign,
 };
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -141,6 +141,7 @@ pub(crate) struct LayoutLine {
 /// break (a section's `NewPage`) produces one chunk per child page.
 pub(crate) struct SubreportChunk {
     pub(crate) ops: Vec<DrawOp>,
+    pub(crate) links: Vec<LinkAnnotation>,
     pub(crate) height: i32,
     /// The child's unresolved currency fixups for this chunk, each paired with its index into
     /// [`Self::ops`]. The parent re-anchors each to the physical page it merges that op onto; an op
@@ -963,6 +964,23 @@ pub(crate) fn translate_op(op: &DrawOp, dx: i32, dy: i32, id_offset: u32) -> Dra
     let mut moved = op.translate(dx, dy);
     if id_offset != 0 {
         if let Some(inst) = moved.source_mut().and_then(|s| s.instance.as_mut()) {
+            *inst += id_offset;
+        }
+    }
+    moved
+}
+
+/// Shift a hyperlink annotation by `(dx, dy)` twips and remap its instance id by `id_offset`,
+/// matching [`translate_op`].
+pub(crate) fn translate_link(
+    link: &LinkAnnotation,
+    dx: i32,
+    dy: i32,
+    id_offset: u32,
+) -> LinkAnnotation {
+    let mut moved = link.translate(dx, dy);
+    if id_offset != 0 {
+        if let Some(inst) = moved.source.as_mut().and_then(|s| s.instance.as_mut()) {
             *inst += id_offset;
         }
     }

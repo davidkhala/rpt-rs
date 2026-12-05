@@ -696,3 +696,195 @@ fn group_footers_fall_back_to_reverse_when_names_do_not_pair() {
     assert_eq!(ordered[0][0].name, "yFooter");
     assert_eq!(ordered[1][0].name, "xFooter");
 }
+
+#[test]
+fn hyperlinks_resolve_external_uris_across_kinds_and_skip_non_external() {
+    use rpt_model::{Hyperlink, HyperlinkType, PictureObject};
+
+    fn link_obj(name: &str, top: i32, kind: HyperlinkType, text: &str) -> ReportObject {
+        let mut o = text_object(name, name, top);
+        o.format.hyperlink = Some(Hyperlink {
+            text: text.into(),
+            kind,
+        });
+        o
+    }
+
+    let mut pic = ReportObject::default();
+    pic.name = "Logo".into();
+    pic.bounds = Rect {
+        left: Twips(120),
+        top: Twips(2000),
+        width: Twips(1800),
+        height: Twips(600),
+    };
+    let mut p = PictureObject::default();
+    p.data = vec![0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+    pic.kind = ReportObjectKind::Picture(p);
+    pic.format.hyperlink = Some(Hyperlink {
+        text: " https://corp.example ".into(),
+        kind: HyperlinkType::Website,
+    });
+    pic.format.tooltip_text = Some("Corp logo".into());
+
+    let mut email_prefixed = link_obj(
+        "MailPre",
+        200,
+        HyperlinkType::AnEMailAddress,
+        "MAILTO:ops@example.com",
+    );
+    email_prefixed.format.tooltip_text = Some("  ".into());
+    let email_bare = link_obj(
+        "MailBare",
+        400,
+        HyperlinkType::AnEMailAddress,
+        "help@example.com",
+    );
+    let html_url = link_obj("HtmlUrl", 600, HyperlinkType::Html, "https://docs.example");
+    let html_file = link_obj(
+        "HtmlFile",
+        800,
+        HyperlinkType::Html,
+        "Introduction to Crystal Reports  Lesson 1.html",
+    );
+    let empty_web = link_obj("EmptyWeb", 1000, HyperlinkType::Website, "   ");
+    let drill = link_obj("Drill", 1200, HyperlinkType::ReportPartDrilldown, "Part1");
+    let mut suppressed = link_obj(
+        "Hidden",
+        1400,
+        HyperlinkType::Website,
+        "https://hidden.example",
+    );
+    suppressed.format.suppress.value = true;
+
+    let mut field_url = db_field_object("UrlField", "t.url", 1600);
+    field_url.format.hyperlink = Some(Hyperlink {
+        text: String::new(),
+        kind: HyperlinkType::CurrentWebsiteField,
+    });
+    let mut field_mail = db_field_object("MailField", "t.mail", 1800);
+    field_mail.format.hyperlink = Some(Hyperlink {
+        text: String::new(),
+        kind: HyperlinkType::CurrentWebsiteField,
+    });
+
+    let mut report = tiny_report(15840);
+    report.report_definition.areas[1].sections[0].height = Twips(3000);
+    report.report_definition.areas[1].sections[0].objects = vec![
+        pic,
+        email_prefixed,
+        email_bare,
+        html_url,
+        html_file,
+        empty_web,
+        drill,
+        suppressed,
+        field_url,
+        field_mail,
+    ];
+    let saved = saved_data(
+        &[
+            ("t.url", FieldValueType::String),
+            ("t.mail", FieldValueType::String),
+        ],
+        &[&["https://field.example/path", "user@field.example"]],
+    );
+    let ds = build_dataset(&SavedDataSource::new(&saved), &report.data_definition);
+    let formulas = rpt_data::compile_formulas(&report.data_definition);
+    let doc = layout(&report, &ds, &formulas);
+
+    let links = &doc.pages[0].links;
+    let uris: Vec<&str> = links.iter().map(|l| l.uri.as_str()).collect();
+    assert_eq!(
+        uris,
+        vec![
+            "https://corp.example",
+            "MAILTO:ops@example.com",
+            "mailto:help@example.com",
+            "https://docs.example",
+            "https://field.example/path",
+            "mailto:user@field.example",
+        ]
+    );
+    assert_eq!(links[0].alt_text.as_deref(), Some("Corp logo"));
+    assert_eq!(
+        links[0].source.as_ref().map(|s| s.kind),
+        Some(rpt_pages::ObjectKind::Image)
+    );
+    assert_eq!(
+        links[1].alt_text, None,
+        "whitespace tooltip normalized to None"
+    );
+    assert_eq!(links[0].bounds.top, Twips(2300), "300 header + 2000 top");
+}
+
+#[test]
+fn can_grow_hyperlink_text_and_subreport_links_use_expected_bounds() {
+    use rpt_model::{Hyperlink, HyperlinkType, Subreport, SubreportObject};
+
+    // Subreport carrying a can-grow multiline hyperlink text object.
+    let mut link_txt = text_object("Multi", "WordOne WordTwo WordThree WordFour", 50);
+    link_txt.bounds.width = Twips(900);
+    link_txt.bounds.height = Twips(200);
+    link_txt.format.can_grow = true;
+    link_txt.format.hyperlink = Some(Hyperlink {
+        text: "https://sub.example".into(),
+        kind: HyperlinkType::Website,
+    });
+
+    let mut nested = Report::default();
+    nested.report_definition.areas = vec![area(
+        AreaSectionKind::ReportHeader,
+        vec![section(
+            AreaSectionKind::ReportHeader,
+            "SubRH",
+            400,
+            vec![link_txt],
+        )],
+    )];
+
+    let mut sub_obj = ReportObject::default();
+    sub_obj.name = "SubObj".into();
+    sub_obj.bounds = Rect {
+        left: Twips(1000),
+        top: Twips(500),
+        width: Twips(3000),
+        height: Twips(1200),
+    };
+    sub_obj.kind = ReportObjectKind::Subreport(SubreportObject {
+        subreport_name: "Sub".into(),
+        ..Default::default()
+    });
+
+    let mut main = Report::default();
+    main.report_definition.areas = vec![area(
+        AreaSectionKind::ReportHeader,
+        vec![section(
+            AreaSectionKind::ReportHeader,
+            "MainRH",
+            2000,
+            vec![sub_obj],
+        )],
+    )];
+    main.subreports = vec![Subreport {
+        name: "Sub".into(),
+        report: Box::new(nested),
+        ..Default::default()
+    }];
+
+    let empty = SavedData::default();
+    let ds = build_dataset(&SavedDataSource::new(&empty), &main.data_definition);
+    let formulas = rpt_data::compile_formulas(&main.data_definition);
+    let doc = layout(&main, &ds, &formulas);
+
+    assert_eq!(doc.pages[0].links.len(), 1);
+    let link = &doc.pages[0].links[0];
+    assert_eq!(link.uri, "https://sub.example");
+    assert_eq!(link.bounds.left, Twips(1100));
+    assert_eq!(link.bounds.top, Twips(550));
+    assert!(
+        link.bounds.height.0 > 200,
+        "can-grow wrapped lines expand clickable height: {:?}",
+        link.bounds
+    );
+}

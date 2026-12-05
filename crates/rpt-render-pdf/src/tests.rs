@@ -1465,3 +1465,114 @@ fn tagging_without_a_conformance_level_claims_nothing_and_needs_nothing() {
     assert!(!text.contains("pdfuaid"), "no accessibility claim");
     assert!(!text.contains("pdfaid"), "no archival claim");
 }
+
+#[test]
+fn link_annotations_emit_uri_and_physical_rect_with_margin_and_y_flip() {
+    use rpt_pages::{LinkAnnotation, Point};
+
+    let mut p = sample();
+    // 0.5 in (720 twips = 36 pt) margin.
+    p.origin = Point::new(720, 720);
+    p.push_link(LinkAnnotation {
+        bounds: rpt_model::Rect {
+            left: Twips(1440),  // 72 pt + 36 pt margin = 108 pt
+            top: Twips(2880),   // 144 pt + 36 pt margin = 180 pt down from top
+            width: Twips(2880), // 144 pt wide -> right = 252 pt
+            height: Twips(720), // 36 pt tall -> bottom = 216 pt down from top
+        },
+        uri: "https://example.com/a(1)".into(),
+        alt_text: Some("Example link".into()),
+        source: Some(
+            ObjectRef::new("Details", ObjectKind::Text)
+                .named("Text1")
+                .with_instance(1),
+        ),
+    });
+
+    let pdf = render_pages(&[p]);
+    let parsed = rpt_test_support::pdf::structure(&pdf);
+    assert_eq!(parsed.pages.len(), 1);
+    assert_eq!(parsed.pages[0].links.len(), 1);
+    let link = &parsed.pages[0].links[0];
+    assert_eq!(link.uri, "https://example.com/a(1)");
+    // Letter height = 792 pt -> y0 = 792 - 216 = 576, y1 = 792 - 180 = 612.
+    assert!((link.rect[0] - 108.0).abs() < 0.01, "{:?}", link.rect);
+    assert!((link.rect[1] - 576.0).abs() < 0.01, "{:?}", link.rect);
+    assert!((link.rect[2] - 252.0).abs() < 0.01, "{:?}", link.rect);
+    assert!((link.rect[3] - 612.0).abs() < 0.01, "{:?}", link.rect);
+}
+
+#[test]
+fn tagged_and_conforming_pdfs_support_bound_and_standalone_link_annotations() {
+    use rpt_pages::LinkAnnotation;
+
+    let mut page = tagging_sample();
+    // Bound link targeting the wrapped field in tagging_sample() (DetailSection1 / F1 / inst 1).
+    page.push_link(LinkAnnotation {
+        bounds: rpt_model::Rect {
+            left: Twips(720),
+            top: Twips(720),
+            width: Twips(4000),
+            height: Twips(400),
+        },
+        uri: "https://bound.example".into(),
+        alt_text: None,
+        source: Some(
+            ObjectRef::new("DetailSection1", ObjectKind::Field)
+                .named("F1")
+                .with_instance(1),
+        ),
+    });
+    // Standalone/artifact link whose source sits on a footer artifact (excluded from band nodes).
+    page.push_link(LinkAnnotation {
+        bounds: rpt_model::Rect {
+            left: Twips(720),
+            top: Twips(15000),
+            width: Twips(4000),
+            height: Twips(200),
+        },
+        uri: "https://footer.example".into(),
+        alt_text: Some("Footer link".into()),
+        source: Some(
+            ObjectRef::new("PageFooterSection1", ObjectKind::Text)
+                .named("Footer1")
+                .with_instance(2),
+        ),
+    });
+
+    // Plain tagged render emits /Link structure elements and both annotations.
+    let tagged_pdf = try_render_pages_with_options(
+        &[page.clone()],
+        &BTreeMap::new(),
+        &PdfOptions {
+            tagged: true,
+            ..PdfOptions::default()
+        },
+    )
+    .expect("tagged link render succeeds");
+    let tagged_text = String::from_utf8_lossy(&tagged_pdf);
+    assert!(tagged_text.contains("/Link"));
+    assert!(tagged_text.contains("/StructParent"));
+    let parsed = rpt_test_support::pdf::structure(&tagged_pdf);
+    assert_eq!(parsed.pages[0].links.len(), 2);
+
+    // Archival and accessible conformance levels must accept both bound and standalone links.
+    for level in [
+        Conformance::PdfA2b,
+        Conformance::PdfA2a,
+        Conformance::PdfUa1,
+    ] {
+        let pdf = try_render_pages_with_options(
+            &[page.clone()],
+            &BTreeMap::new(),
+            &PdfOptions {
+                conformance: level,
+                semantics: full_semantics(),
+                ..PdfOptions::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("{level} failed with link annotations: {e}"));
+        let parsed = rpt_test_support::pdf::structure(&pdf);
+        assert_eq!(parsed.pages[0].links.len(), 2, "{level}");
+    }
+}
