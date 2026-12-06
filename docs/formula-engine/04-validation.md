@@ -10,7 +10,7 @@ It is designed as the diagnostics source for a formula language server: every di
 
 ## Checking a whole report from the CLI
 
-`rpt formulas <file.rpt>` runs everything on this page over every formula a report defines — formula fields, the record-
+`rpt-data formulas <file.rpt>` runs everything on this page over every formula a report defines — formula fields, the record-
 and group-selection formulas, and conditional-format formulas wherever they hang (on a section, an object's format, its
 border, or a field/text object's font color), in the main report and every subreport — reading the `.rpt`
 alone, with no database and no render. It **lists each formula**, marked `ok` / `warn` / `ERROR` / `empty`, with the

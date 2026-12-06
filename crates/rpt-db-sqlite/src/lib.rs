@@ -46,7 +46,7 @@ impl SqliteSource {
     /// - [`DbError::NoQuery`] — no query could be built for the report (it binds no table).
     /// - [`DbError::Connect`] — the database could not be opened or reached.
     /// - [`DbError::Query`] — the statement failed; the error carries the SQL and, for a missing
-    ///   table or column, a pointer at `rpt sql` (see [`DbError::hint`]).
+    ///   table or column, a schema-mismatch note (see [`DbError::hint`]).
     pub fn fetch(
         url: &str,
         database: &Database,
@@ -69,7 +69,7 @@ impl SqliteSource {
     /// - [`DbError::NoQuery`] — no query could be built for the report (it binds no table).
     /// - [`DbError::Connect`] — the database could not be opened or reached.
     /// - [`DbError::Query`] — the statement failed; the error carries the SQL and, for a missing
-    ///   table or column, a pointer at `rpt sql` (see [`DbError::hint`]).
+    ///   table or column, a schema-mismatch note (see [`DbError::hint`]).
     pub fn fetch_for_report(
         url: &str,
         report: &Report,
@@ -102,7 +102,7 @@ impl SqliteSource {
     /// # Errors
     ///
     /// [`DbError::Query`] if the statement fails. The error carries the SQL and, for a missing table
-    /// or column, a pointer at `rpt sql` (see [`DbError::hint`]).
+    /// or column, a schema-mismatch note (see [`DbError::hint`]).
     pub fn run_query(conn: &Connection, query: &SqlQuery) -> Result<SqliteSource, DbError> {
         // Attach the failing statement once here rather than at each `map_err(DbError::query)` below:
         // without it the driver's "no such table: x" arrives with no way to see what was actually sent.
@@ -188,7 +188,7 @@ impl SqliteConn {
     /// # Errors
     ///
     /// [`DbError::Query`] if the statement fails. The error carries the SQL and, for a missing table
-    /// or column, a pointer at `rpt sql` (see [`DbError::hint`]).
+    /// or column, a schema-mismatch note (see [`DbError::hint`]).
     pub fn run(&self, query: &SqlQuery) -> Result<SqliteSource, DbError> {
         SqliteSource::run_query(&self.conn, query)
     }

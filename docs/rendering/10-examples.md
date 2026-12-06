@@ -299,7 +299,7 @@ or — for a single-server report — the generic `RPT_DB_URL` / `DATABASE_URL`.
 
 ```sh
 # Discover exactly which variables this report needs.
-rpt-render report.rpt --list-sources
+rpt-data sources report.rpt
 
 # Render from a live database (URL from the environment).
 RPT_DB_URL='postgres://user:pass@host:5432/dbname' rpt-render report.rpt --db -o out.pdf -v
@@ -462,11 +462,11 @@ The severity rule is worth knowing when deciding what to escalate: a fail-open t
 yours to collect — pass a `rpt_data::CollectingSink` via `rpt_data::DatasetOptions` and convert them with
 `rpt_render::data_diagnostics::from_evals`, or they are silently discarded.
 
-The `rpt-render` **CLI** does have a typed error — `rpt_render_cli::RenderError`, with `Rpt` / `Datasource` / `Params` /
-`Db` / `Io` / `Output` / `Conformance` variants — because resolving a connection URL, coercing `-p` values, checking a
+The `rpt-render` **CLI** does have a typed error — `rpt_render_cli::RenderError`, with `Rpt` / `Datasource` /
+`Io` / `Output` / `Conformance` variants — because resolving a connection URL, coercing `-p` values, checking a
 `--pdfa`/`--pdfua` claim, and writing multi-page output are all things the binary owns. It is a property of the CLI, not
 of the library. `RenderError::hint()` carries the follow-up where there is one: for a `Db` failure the failing
-statement, and for a missing table or column a pointer at `rpt sql <file>`; for a `Conformance` failure, one line per
+statement and a schema-mismatch note (run `rpt-data sql <file>` to inspect); for a `Conformance` failure, one line per
 unmet requirement.
 
 ---

@@ -53,19 +53,22 @@ The crates are not on crates.io yet — build from source with a Rust toolchain:
 cargo build --release
 ```
 
-The two binaries you want land in `target/release/`: `rpt` (inspect/export) and `rpt-render` (render). Or skip Rust
-entirely and build the [Docker image](docs/project/building.md#docker), which contains nothing but those two binaries,
-statically linked.
+The three binaries you want land in `target/release/`: `rpt` (inspect/export), `rpt-data` (data sources, SQL planning,
+formula validation, and live/saved fetching), and `rpt-render` (render). Or skip Rust entirely and build the
+[Docker image](docs/project/building.md#docker).
 
 ## Usage
 
-A taste of what the two binaries do; `--help` on either lists the rest.
+A taste of what the three binaries do; `--help` on any of them lists the rest.
 
 ```sh
 rpt inspect report.rpt              # version, summary info, streams
 rpt json-dump report.rpt out.json   # the whole decoded definition as JSON (or `rpt kdl`)
-rpt sql report.rpt                  # every SQL it can run — generated and stored — with provenance
-rpt formulas report.rpt             # check every formula; exit 1 if any is broken
+
+rpt-data sources report.rpt         # data sources, tables, and required RPT_DB_URL_* env vars
+rpt-data sql report.rpt             # every SQL it can run — generated and stored — with provenance
+rpt-data formulas report.rpt        # check every formula; exit 1 if any is broken
+rpt-data fetch report.rpt --db      # fetch rows directly without rendering
 
 rpt-render report.rpt --font-dir ./fonts -o out.pdf      # render the saved data using local fonts
 rpt-render report.rpt --font-dir ./fonts -p Region=West > out.pdf
@@ -74,7 +77,7 @@ rpt-render report.rpt --system-fonts -o out.pdf         # or opt into the host's
 ```
 
 To read rows from a live database instead, pass `--db`; the URL comes from the environment rather than a flag, and
-`--list-sources` tells you which variable to set:
+`rpt-data sources` tells you which variable to set:
 
 ```sh
 RPT_DB_URL='postgres://user:pass@host:5432/db' rpt-render report.rpt --db --font-dir ./fonts -o out.pdf

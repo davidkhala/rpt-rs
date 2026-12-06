@@ -1,0 +1,39 @@
+[package]
+name = "rpt-data-cli"
+description = "Data-layer CLI for Crystal Reports (.rpt) files: sources, SQL planning, formula checking, and live/saved fetching"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "rpt-data"
+path = "src/main.rs"
+
+[dependencies]
+rpt-reader = { workspace = true }
+rpt-datasource = { workspace = true }
+rpt-data = { workspace = true }
+rpt-formula = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+rpt-test-support = { workspace = true }
+rusqlite = { workspace = true, features = ["bundled"] }
+
+[features]
+default = ["db-postgres", "db-sqlite"]
+db = ["rpt-datasource/db"]
+db-postgres = ["db", "rpt-datasource/db-postgres"]
+db-sqlite = ["db", "rpt-datasource/db-sqlite"]
+db-mssql = ["db", "rpt-datasource/db-mssql"]
+
+[lints]
+workspace = true

@@ -31,14 +31,6 @@ pub(crate) enum Command {
         file: String,
         json: bool,
     },
-    Formulas {
-        file: String,
-        json: bool,
-        /// Report only through the exit status.
-        quiet: bool,
-        /// Print each formula's source under its listing line.
-        source: bool,
-    },
     Saved {
         file: String,
         json: bool,
@@ -48,12 +40,6 @@ pub(crate) enum Command {
     Dump {
         files: Vec<String>,
         opts: DumpOpts,
-    },
-    Sql {
-        file: String,
-        json: bool,
-        dialect: Option<String>,
-        color: bool,
     },
     JsonDump {
         input: String,
@@ -277,19 +263,6 @@ pub(crate) fn parse(cmd: &str, args: &[String]) -> Result<Command, ArgsError> {
                 json: bag.has("--json"),
             })
         }
-        "formulas" => {
-            let bag = collect(
-                cmd,
-                &[("--json", Flag), ("--quiet", Flag), ("--source", Flag)],
-                args,
-            )?;
-            Ok(Command::Formulas {
-                file: one_file(&bag)?,
-                json: bag.has("--json"),
-                quiet: bag.has("--quiet"),
-                source: bag.has("--source"),
-            })
-        }
         "saved" => {
             let bag = collect(
                 cmd,
@@ -350,24 +323,6 @@ pub(crate) fn parse(cmd: &str, args: &[String]) -> Result<Command, ArgsError> {
             Ok(Command::Dump {
                 files: bag.positionals,
                 opts,
-            })
-        }
-        "sql" => {
-            let bag = collect(
-                cmd,
-                &[
-                    ("--json", Flag),
-                    ("--dialect", Value),
-                    ("--color", Flag),
-                    ("--no-color", Flag),
-                ],
-                args,
-            )?;
-            Ok(Command::Sql {
-                file: one_file(&bag)?,
-                json: bag.has("--json"),
-                dialect: bag.get("--dialect").map(str::to_string),
-                color: use_color(bag.has("--color"), bag.has("--no-color")),
             })
         }
         "json-dump" => {

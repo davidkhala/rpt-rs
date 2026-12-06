@@ -1293,10 +1293,8 @@ name = "rpt-cli"
 version = "0.4.0"
 dependencies = [
  "kdl",
- "rpt-formula",
  "rpt-json",
  "rpt-kdl",
- "rpt-query",
  "rpt-reader",
  "rpt-test-support",
  "serde",
@@ -1312,6 +1310,35 @@ dependencies = [
  "rpt-formula",
  "rpt-model",
  "rpt-test-support",
+ "thiserror",
+]
+
+[[package]]
+name = "rpt-data-cli"
+version = "0.4.0"
+dependencies = [
+ "rpt-data",
+ "rpt-datasource",
+ "rpt-formula",
+ "rpt-reader",
+ "rpt-test-support",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "rpt-datasource"
+version = "0.4.0"
+dependencies = [
+ "rpt-data",
+ "rpt-db-mssql",
+ "rpt-db-postgres",
+ "rpt-db-sqlite",
+ "rpt-formula",
+ "rpt-model",
+ "rpt-query",
  "thiserror",
 ]
 
@@ -1463,12 +1490,8 @@ name = "rpt-render-cli"
 version = "0.4.0"
 dependencies = [
  "rpt-data",
- "rpt-db-mssql",
- "rpt-db-postgres",
- "rpt-db-sqlite",
- "rpt-formula",
+ "rpt-datasource",
  "rpt-pages",
- "rpt-query",
  "rpt-reader",
  "rpt-render",
  "rpt-test-support",

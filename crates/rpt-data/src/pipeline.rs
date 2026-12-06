@@ -250,8 +250,8 @@ fn build_dataset_inner(
                         format!(
                             "0 of {offered} row(s) kept: {selection_name} FAILED on \
                              {failed} of them, first as {detail}. Check that every field and \
-                             parameter it references exists — compare `rpt saved <file>` (or `rpt \
-                             sql <file>`) and `rpt inputs <file>` against the formula"
+                             parameter it references exists in the report's schema and parameter \
+                             definitions"
                         ),
                     )
                 } else {
@@ -261,8 +261,8 @@ fn build_dataset_inner(
                         DiagnosticKind::AllRowsExcluded,
                         format!(
                             "0 of {offered} row(s) kept: {selection_name} excluded \
-                             every row. If the report expects parameters, check their values (`rpt \
-                             inputs <file>` lists them) — a defaulted parameter often selects nothing"
+                             every row. If the report expects parameters, check their values — a \
+                             defaulted parameter often selects nothing"
                         ),
                     )
                 });

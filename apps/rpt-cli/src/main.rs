@@ -3,10 +3,10 @@
 //! Subcommands: `inspect` (report + per-stream summary), `inputs` (the report's parameters),
 //! `tree` (a structural tree of the decoded records), `streams` (record coverage
 //! per stream), `dump` (the byte-layout workbench for a record's raw bytes), `saved`
-//! (the report's decoded saved-data rows), `sql` (the SQL the report can run against its database),
-//! `json-dump` (the exhaustive JSON export), and the write-path commands `anonymize` (strip
-//! authoring metadata) / `reencode` / `patch` (run the writer to a new `.rpt`). Any command accepts `--json`; run `rpt <COMMAND> --help` for
-//! command-specific options.
+//! (the report's decoded saved-data rows), `json-dump` (the exhaustive JSON export), `kdl` (the
+//! KDL export), and the write-path commands `anonymize` (strip authoring metadata) / `reencode` /
+//! `patch` (run the writer to a new `.rpt`). Any command accepts `--json`; run `rpt <COMMAND> --help`
+//! for command-specific options.
 //!
 //! Each command lives in its own module (`inspect`/`inputs`/`tree`/`streams`/`dump`/`saved`/`reencode`);
 //! the `json-dump` and `kdl` export surfaces live in the `rpt-json` and `rpt-kdl` libraries. Shared
@@ -16,13 +16,11 @@
 mod anonymize;
 mod args;
 mod dump;
-mod formulas;
 mod inputs;
 mod inspect;
 mod kdl;
 mod reencode;
 mod saved;
-mod sql;
 mod streams;
 mod tree;
 mod util;
@@ -58,8 +56,6 @@ COMMANDS:
     streams    record coverage per stream (decode-coverage meter)
     dump       byte-layout workbench: annotated hex dump of a record's field bytes
     saved      the report's decoded saved-data rows (schema + cached rowset)
-    sql        the SQL the report can run against its database (generated + stored commands)
-    formulas   check every formula in the report for syntax and semantic errors (no render)
     json-dump  export the report as exhaustive, deterministic JSON (the decoded model)
     kdl        export the report as a KDL document (human-readable authoring surface)
     anonymize  remove authoring metadata (author, last saver, import paths) to a new .rpt
@@ -71,8 +67,9 @@ GLOBAL OPTIONS:
     -h, --help     show help (per command: `rpt <COMMAND> --help`)
     -V, --version  show the version and exit
 
-    All commands are read-only. To export the whole decoded report, use `rpt json-dump <file.rpt>`;
-    to render it to PDF, use `rpt-render <file.rpt> -o <output>`.
+    All inspection commands are read-only. To export the whole decoded report, use
+    `rpt json-dump <file.rpt>`; for data sources, SQL planning, formula checking, and fetching,
+    use `rpt-data`; to render to PDF, use `rpt-render <file.rpt> -o <output>`.
 
 ABOUT:
     Part of the rpt-rs project — a pure-Rust reader for the Crystal Reports (.rpt) format.
@@ -90,8 +87,6 @@ fn help_for(cmd: &str) -> Option<&'static str> {
         "streams" => Some(streams::HELP),
         "dump" => Some(dump::HELP),
         "saved" => Some(saved::HELP),
-        "sql" => Some(sql::HELP),
-        "formulas" => Some(formulas::HELP),
         "json-dump" => Some(rpt_json::JSON_DUMP_HELP),
         "kdl" => Some(kdl::HELP),
         "anonymize" => Some(anonymize::HELP),
@@ -165,12 +160,6 @@ fn dispatch(command: Command) -> ExitCode {
             color,
         } => run(tree::tree(&file, json, depth, color)),
         Command::Streams { file, json } => run(streams::streams(&file, json)),
-        Command::Formulas {
-            file,
-            json,
-            quiet,
-            source,
-        } => run(formulas::run(&file, json, quiet, source)),
         Command::Saved {
             file,
             json,
@@ -178,15 +167,6 @@ fn dispatch(command: Command) -> ExitCode {
             limit,
         } => run(saved::saved(&file, json, schema_only, limit.as_deref())),
         Command::Dump { files, opts } => run(dump::dump(&files, &opts)),
-        Command::Sql {
-            file,
-            json,
-            dialect,
-            color,
-        } => run(match sql::parse_dialect(dialect.as_deref()) {
-            Ok(d) => sql::sql(&file, json, d, color),
-            Err(e) => Err(e),
-        }),
         Command::JsonDump {
             input,
             output,

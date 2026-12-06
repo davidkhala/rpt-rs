@@ -90,7 +90,7 @@ impl PostgresSource {
     /// - [`DbError::NoQuery`] — no query could be built for the report (it binds no table).
     /// - [`DbError::Connect`] — the database could not be opened or reached.
     /// - [`DbError::Query`] — the statement failed; the error carries the SQL and, for a missing
-    ///   table or column, a pointer at `rpt sql` (see [`DbError::hint`]).
+    ///   table or column, a schema-mismatch note (see [`DbError::hint`]).
     pub fn fetch(
         conn_str: &str,
         database: &Database,
@@ -122,7 +122,7 @@ impl PostgresSource {
     /// - [`DbError::NoQuery`] — no query could be built for the report (it binds no table).
     /// - [`DbError::Connect`] — the database could not be opened or reached.
     /// - [`DbError::Query`] — the statement failed; the error carries the SQL and, for a missing
-    ///   table or column, a pointer at `rpt sql` (see [`DbError::hint`]).
+    ///   table or column, a schema-mismatch note (see [`DbError::hint`]).
     pub fn fetch_with_selection(
         conn_str: &str,
         database: &Database,
@@ -147,7 +147,7 @@ impl PostgresSource {
     /// - [`DbError::NoQuery`] — no query could be built for the report (it binds no table).
     /// - [`DbError::Connect`] — the database could not be opened or reached.
     /// - [`DbError::Query`] — the statement failed; the error carries the SQL and, for a missing
-    ///   table or column, a pointer at `rpt sql` (see [`DbError::hint`]).
+    ///   table or column, a schema-mismatch note (see [`DbError::hint`]).
     pub fn fetch_for_report(
         conn_str: &str,
         report: &Report,
@@ -173,7 +173,7 @@ impl PostgresSource {
     /// # Errors
     ///
     /// [`DbError::Query`] if the statement fails. The error carries the SQL and, for a missing table
-    /// or column, a pointer at `rpt sql` (see [`DbError::hint`]).
+    /// or column, a schema-mismatch note (see [`DbError::hint`]).
     pub fn run_query(
         client: &mut postgres::Client,
         query: &SqlQuery,
@@ -191,7 +191,7 @@ impl PostgresSource {
     /// # Errors
     ///
     /// [`DbError::Query`] if the statement fails. The error carries the SQL and, for a missing table
-    /// or column, a pointer at `rpt sql` (see [`DbError::hint`]).
+    /// or column, a schema-mismatch note (see [`DbError::hint`]).
     pub fn run_query_typed(
         client: &mut postgres::Client,
         query: &SqlQuery,
@@ -371,7 +371,7 @@ impl PostgresConn {
     /// # Errors
     ///
     /// [`DbError::Query`] if the statement fails. The error carries the SQL and, for a missing table
-    /// or column, a pointer at `rpt sql` (see [`DbError::hint`]).
+    /// or column, a schema-mismatch note (see [`DbError::hint`]).
     pub fn ping(&mut self) -> Result<(), DbError> {
         self.client
             .simple_query("SELECT 1")
@@ -395,7 +395,7 @@ impl PostgresConn {
     /// # Errors
     ///
     /// [`DbError::Query`] if the statement fails. The error carries the SQL and, for a missing table
-    /// or column, a pointer at `rpt sql` (see [`DbError::hint`]).
+    /// or column, a schema-mismatch note (see [`DbError::hint`]).
     pub fn run(&mut self, query: &SqlQuery) -> Result<PostgresSource, DbError> {
         PostgresSource::run_query(&mut self.client, query)
     }
@@ -407,7 +407,7 @@ impl PostgresConn {
     /// # Errors
     ///
     /// [`DbError::Query`] if the statement fails. The error carries the SQL and, for a missing table
-    /// or column, a pointer at `rpt sql` (see [`DbError::hint`]).
+    /// or column, a schema-mismatch note (see [`DbError::hint`]).
     pub fn run_typed(
         &mut self,
         query: &SqlQuery,

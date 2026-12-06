@@ -21,8 +21,6 @@
 //! Warnings feed the **fidelity channel**: each [`warn`](Log::warn) is recorded so the run can
 //! end with a one-line summary count ("rendered with N warnings").
 
-#[cfg(feature = "db")]
-use std::cell::Cell;
 use std::cell::RefCell;
 use std::io::IsTerminal;
 
@@ -102,10 +100,6 @@ pub struct Log {
     level: Level,
     color: bool,
     warnings: RefCell<Vec<String>>,
-    /// Monotonic counter handing out a 1-based id to each SQL query across all scopes (main report +
-    /// every subreport), so a query's SQL / execution / row-count lines can be tagged `[query N]`.
-    #[cfg(feature = "db")]
-    query_seq: Cell<usize>,
 }
 
 impl Log {
@@ -116,23 +110,10 @@ impl Log {
             level,
             color,
             warnings: RefCell::new(Vec::new()),
-            #[cfg(feature = "db")]
-            query_seq: Cell::new(0),
         }
     }
 
-    /// Allocate the next 1-based query id, shared across the main report and all subreport scopes,
-    /// so the SQL / execution / row-count lines of one query can be grouped by a `[query N]` tag.
-    #[cfg(feature = "db")]
-    pub fn next_query_id(&self) -> usize {
-        let n = self.query_seq.get() + 1;
-        self.query_seq.set(n);
-        n
-    }
-
     /// Is verbose (`-v`) detail being printed? Guard expensive-to-format `DEBUG` lines with this.
-    /// Only the live-DB path has any (the generated SQL), so a DB-free build does not carry it.
-    #[cfg(feature = "db")]
     pub fn is_verbose(&self) -> bool {
         self.level >= Level::Verbose
     }

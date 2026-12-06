@@ -11,7 +11,7 @@ rpt-render <file.rpt> [OPTIONS]
 DATASOURCE (default: the report's saved data if present, else empty)
     --saved            use the report's embedded saved data
     --db               fetch rows live from the database URL(s) in the environment
-    --list-sources     print the report's live sources + the env var to set for each, then exit
+                       (use `rpt-data sources <file>` to discover what `--db` needs)
     --list-fonts       print the font library a render would use, then exit (needs no <file.rpt>);
                        -v lists every face; combines with --font-dir, --font, and --system-fonts
 
@@ -134,11 +134,11 @@ RPT_DB_URL='postgres://user:pass@db.example.com:5432/dbname?sslmode=require'
 For a single-server report, set `RPT_DB_URL` (or the 12-factor `DATABASE_URL` fallback; `RPT_DB_URL` takes precedence).
 A report plus its subreports can read from more than one server; each distinct server gets its own
 `RPT_DB_URL_<SERVER>` variable, where `<SERVER>` is the server name upper-cased with non-alphanumerics turned to `_`.
-Run `--list-sources` to print the exact variable name for each source:
+Run `rpt-data sources <file>` to print the exact variable name for each source:
 
 ```sh
 # Discover what --db needs for this report
-rpt-render report.rpt --list-sources
+rpt-data sources report.rpt
 
 # Render from a live database (URL from the environment), verbose
 RPT_DB_URL='postgres://user:pass@host:5432/dbname' rpt-render report.rpt --db -o out.pdf -v

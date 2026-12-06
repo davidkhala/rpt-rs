@@ -27,13 +27,12 @@ rpt <COMMAND> <file.rpt> [--json] [--depth N] [--color | --no-color]
 | `tree <file>`     | A structural tree of the decoded records, grouped by source stream. Each node is tagged by kind — `CfbStream(<name>)` (first tier: the main report's `Contents`, then each subreport's `Subdocument N/Contents`), `Branch(<type>)` (a node with nested children), or `Leaf(<type>)` (a node with none) — where `<type>` is the registry name or raw `0xNNNN` word. For record types the decoder understands (the field-format records, the paper-size record, group-area options, summary definitions, OLE object items, a field object's special-field type, and cross-tab custom members) the node shows a concise decoded summary of the record's stored values (e.g. `DecimalPlaces=2 Negative=Bracketed`); every other record shows a truncated preview of its raw content. Node kinds use plain CFB/tree vocabulary, not project-specific terms. With `--json`, a recognized node carries the decoded values as a `decoded` object alongside `preview`.                                                                                                                                                                                                                                                                                                                        |
 | `streams <file>`  | Record coverage per stream: how many **outermost** records the stream holds and how many its **record tree** holds, how many of the latter are still Unknown (undecoded), logical vs on-disk byte sizes, and the top record types (named in that stream's own vocabulary), plus what the saved-data path made of the report's stored rows. The meter for decode coverage. The two populations answer different questions, and the output names which is which: the outermost records are the linear walk, where a record's content spans the records nested inside it, and only its spans lie side by side — so the uncovered-byte account is read off it; the tree is every record at every depth (what `tree` and `dump` count), and the unrecognized-type census is read off it, since a record type that only ever occurs nested never reaches the linear walk.                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `dump <file…>`    | The byte-layout workbench for a record's raw bytes. Selects records by `--type` (hex `0x76` or a registry name like `Formula`) and dumps each one's **own field bytes**, demasked, as annotated hex plus the length-prefixed strings they contain, read through the reader's own scanner (`rpt_reader::raw::lp_strings`) so the workbench and the decoder cannot disagree about what is text. A record's content is a sequence of pieces — runs of its own field bytes and the records nested between them — and the hex joins the runs, so a record with children shows its seam offsets and bytes either side of a seam are not adjacent on disk. What follows the hex depends on the record type: one decoded from a declarative **field table** gets that table's own reading (every field's name, value and byte range, its skip runs left visible, and whether the table consumed the record exactly — the check a new table has to pass), while a type without one gets the **scalar-probe grid** (u16/u32, big- and little-endian, at every offset) — the instrument for locating a field no table names yet. With no `--type` it prints the stream's record-type index; given two or more files it also prints a byte-aligned minimal-pair diff of the first match in each. |
-| `saved <file>`    | The report's **decoded saved-data rows**: the column schema (names + value types) and the cached rowset a report carries when saved with data (stored record order; not the engine's result rowset). `--schema` prints only the columns + record count; `--limit N` caps the rows (default 20; `all` for every row). The decoded-rows counterpart to `dump`'s raw bytes — reports the record count even when the batch class doesn't decode, so you know to `dump` the raw bytes. Only the **top-level** report's batch is decoded; a report whose rows live in a subreport's own subdocument is reported as such rather than as a report with none.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| `sql <file>`      | **Every SQL statement the report can run against its database**, each tagged with where it came from: the engine's generated join `SELECT` (built from the table/link graph, pruned to the referenced tables, with the record-selection formula pushed into `WHERE`), each **stored SQL Command** (`Table.CommandText`) emitted verbatim, and each **SQL Expression field** — recursively through subreports. Also summarises the **connections** (server / database / driver / user) and the table list. `--dialect postgres` (default) `/ sqlite / mssql` picks the generated query's dialect. Static analysis — **no database connection is made**; it's the SQL the report *would* issue.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| `formulas <file>` | **Every formula the report defines, listed and checked** — one line per formula marked `ok`/`warn`/`ERROR`/`empty`, with findings indented beneath, so you can see what was covered and not just how many; `--source` quotes each body. Covers formula fields, the record- and group-selection formulas, and conditional-format formulas wherever they hang (section, object format, border, font color), through every subreport. Reports syntax errors (the parser) and semantic ones (unknown functions, wrong arity, operator type errors) with the offending byte span. Exits 1 if any formula has an error, so it works as a CI gate. Reads the file alone — no database, no render. `--quiet` reports only through the exit status. This is the only thing that rejects a broken formula: everywhere else the parser recovers, the evaluator runs the partial parse, and the field renders blank.                                                                                                                                                                                                                                                                                                                                                                             |
+| `saved <file>`    | The report's **decoded saved-data rows**: the column schema (names + value types) and the cached rowset a report carries when saved with data (stored record order; not the engine's result rowset). `--schema` prints only the columns + record count; `--limit N` caps the rows (default 20; `all` for every row). The decoded-rows counterpart to `dump`'s raw bytes — reports the record count even when the batch class doesn't decode, so you know to `dump` the raw bytes. Only the **top-level** report's batch is decoded; a report whose rows live in a subreport's own subdocument is reported as such rather than as a report with none. |
+
+> For data-layer inspection and execution (`sources`, `sql`, `formulas`, `fetch`), use the **`rpt-data`** CLI.
 
 `--json` emits the command's output as JSON instead of text, for scripting. `--depth N` (for `tree`) caps the tree at N
 record levels (the stream tier is always shown); deeper nodes are collapsed to a `… N more` marker.
-`--dialect D` (for `sql`) selects the generated query's SQL dialect (`postgres` (default) / `sqlite` / `mssql`).
 `rpt <command> --help` prints scoped, per-command help. `rpt --version` (`-V`) prints the version the binary was built
 from, which is also the first line of `--help`.
 
@@ -54,11 +53,9 @@ the last two reached by naming the stream, e.g. `--stream ReportParametersStream
 `--type` accepts a name from any of them (`--type QeIndex`, `--type CurrentValueRecord`), since the name identifies its
 own stream.
 
-`tree` and `sql` colorize by **prominence** — for `tree`, recognized record types and field/text content are
+`tree` colorizes by **prominence** — recognized record types and field/text content are
 highlighted, large embedded data blobs (images / saved data, shown as `[N B blob]`) are flagged in magenta, while
-scaffolding (unknown types, small byte runs, tree connectors) is dimmed; for `sql`, section headers, table names, and
-each statement's source are highlighted while scaffolding (indices, separators, field labels) is dimmed and the SQL
-bodies stay plain for readability. Color is on by default when writing to a terminal and off when piped/redirected.
+scaffolding (unknown types, small byte runs, tree connectors) is dimmed. Color is on by default when writing to a terminal and off when piped/redirected.
 `--color` forces it on (e.g. to keep colors through a pager), `--no-color` forces it off; the `NO_COLOR` and
 `CLICOLOR_FORCE` environment variables are also honored. The codes are standard ANSI SGR sequences — no extra
 dependency.
@@ -87,52 +84,7 @@ rpt dump base.rpt variant.rpt --type 0x0121
 
 # The decoded saved-data rows (schema + cached rowset)
 rpt saved report.rpt --limit all
-
-# Every SQL the report can issue (generated queries + stored commands), with provenance
-rpt sql report.rpt
-
-# The same as JSON (e.g. to extract just the stored SQL Commands), targeting SQLite
-rpt sql report.rpt --dialect sqlite --json
-
-# Check every formula for syntax and semantic errors, without rendering (exit 1 if any error)
-rpt formulas report.rpt
 ```
-
-`rpt formulas` exists because nothing else rejects a broken formula: the parser recovers from a syntax error, the
-evaluator runs the partial parse, and the field renders blank — indistinguishable from a null value or an unimplemented
-feature. It **lists every formula it checked**, marked `ok` / `warn` / `ERROR`, with any findings indented beneath — a
-count alone would not tell you whether the formula you care about was among them:
-
-```console
-$ rpt formulas report.rpt
-report.rpt
-  ok     the record-selection formula                    crystal, 1 line
-  ERROR  section Details's Section_Visibility formula    crystal, 1 line
-           error: expected `)` at byte 14 (near `;`)
-  empty  formula "Unused"                                crystal, 0 lines
-
-1 formula checked, 1 declared but empty — 1 error, 0 warnings
-```
-
-`empty` is a formula field the report declares but left blank — listed so the accounting is complete, and excluded from
-the checked count since there is nothing to verify. `--source` quotes each formula's body under its line:
-
-```console
-$ rpt formulas report.rpt --source
-report.rpt
-  ok     formula "Xcount"  crystal, 12 lines
-         │ Local NumberVar Index;
-         │ Local NumberVar Xcount := 0;
-         │ For Index := 1 to Length({Product.Size}) Step 1 Do (
-         │     If ({Product.Size}[Index] = "x") Then (Xcount := Xcount + 1;)
-         │ );
-         │ Xcount
-```
-
-Coverage is formula fields, the record- and group-selection formulas, and conditional-format formulas wherever they
-hang — on a **section**, an object's format, its **border**, or a field/text object's **font color** — through every
-subreport. (Sections are where most of them live in practice.) `--json` always includes each formula's source, kind,
-syntax, and size, with no `--source` needed; `--quiet` reports only through the exit status.
 
 ## The write path (`anonymize` / `reencode` / `patch`)
 

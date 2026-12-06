@@ -1,0 +1,32 @@
+[package]
+name = "rpt-datasource"
+description = "Data-layer orchestration: datasource enumeration, parameter coercion, selection composition, query planning, and optional live DB fetching"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rpt-model = { workspace = true }
+rpt-formula = { workspace = true }
+rpt-data = { workspace = true }
+rpt-query = { workspace = true }
+thiserror = { workspace = true }
+rpt-db-postgres = { workspace = true, optional = true }
+rpt-db-sqlite = { workspace = true, optional = true }
+rpt-db-mssql = { workspace = true, optional = true }
+
+[features]
+default = []
+db = []
+db-postgres = ["db", "dep:rpt-db-postgres"]
+db-sqlite = ["db", "dep:rpt-db-sqlite"]
+db-mssql = ["db", "dep:rpt-db-mssql"]
+
+[lints]
+workspace = true

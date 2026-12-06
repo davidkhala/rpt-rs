@@ -595,8 +595,7 @@ impl<E: std::error::Error + 'static> DbError<E> {
     }
 
     /// Extra lines a reporter should print beneath the message: the failing statement, and — when the
-    /// driver's complaint looks like a missing table or column — a pointer at `rpt sql`, which prints
-    /// every SQL the report can issue with table provenance and needs no database.
+    /// driver's complaint looks like a missing table or column — a schema-mismatch note.
     ///
     /// Kept out of `Display` so the error stays one line while the detail is still reachable.
     pub fn hint(&self) -> Option<String> {
@@ -619,8 +618,7 @@ impl<E: std::error::Error + 'static> DbError<E> {
         {
             out.push(
                 "the report expects a table or column the database does not have; \
-                 run `rpt sql <file>` to see every query the report can issue, with the table each \
-                 column comes from, and compare that against the schema"
+                 compare the report's generated query and table schema against the database"
                     .to_string(),
             );
         }

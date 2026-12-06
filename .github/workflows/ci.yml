@@ -53,8 +53,8 @@ jobs:
         run: cargo fmt --all --check
       - name: Clippy
         run: cargo clippy --all-targets --all-features -- -D warnings
-      # --all-targets compiles every binary (rpt, rpt-render) and test/bench target, so a broken
-      # build in any of them fails CI here rather than only when that target is exercised.
+      # --all-targets compiles every binary (rpt, rpt-data, rpt-render) and test/bench target, so a
+      # broken build in any of them fails CI here rather than only when that target is exercised.
       - name: Build (all features, all targets)
         run: cargo build --all-features --all-targets
 
@@ -220,10 +220,36 @@ jobs:
       # against; the shipping configuration is the one WITHOUT it.
       - name: rpt-formula without default features
         run: cargo clippy -p rpt-formula --no-default-features --all-targets -- -D warnings
-      # The renderer CLI's live-DB backends. Its ~40 cfg blocks are the largest feature-switched
-      # surface in the workspace, and each driver selects a different subset of them: with no driver
-      # the whole DB path is compiled out, and with one driver the other's is. Both drivers together
-      # is the default, covered by `check`.
+      # Data-layer facade and CLI live-DB backend combinations.
+      - name: rpt-datasource with no database drivers
+        run: cargo clippy -p rpt-datasource --no-default-features --all-targets -- -D warnings
+      - name: rpt-datasource with only PostgreSQL
+        run: cargo clippy -p rpt-datasource --no-default-features --features db-postgres --all-targets -- -D warnings
+      - name: rpt-datasource with only SQLite
+        run: cargo clippy -p rpt-datasource --no-default-features --features db-sqlite --all-targets -- -D warnings
+      - name: rpt-datasource with only SQL Server
+        run: cargo clippy -p rpt-datasource --no-default-features --features db-mssql --all-targets -- -D warnings
+      - name: rpt-datasource rejects `db` without a driver
+        run: |
+          if cargo build -p rpt-datasource --no-default-features --features db 2>/dev/null; then
+            echo "::error::--features db built without a driver; the compile_error! guard is gone"
+            exit 1
+          fi
+      - name: rpt-data-cli with no database drivers
+        run: cargo clippy -p rpt-data-cli --no-default-features --all-targets -- -D warnings
+      - name: rpt-data-cli with only PostgreSQL
+        run: cargo clippy -p rpt-data-cli --no-default-features --features db-postgres --all-targets -- -D warnings
+      - name: rpt-data-cli with only SQLite
+        run: cargo clippy -p rpt-data-cli --no-default-features --features db-sqlite --all-targets -- -D warnings
+      - name: rpt-data-cli with only SQL Server
+        run: cargo clippy -p rpt-data-cli --no-default-features --features db-mssql --all-targets -- -D warnings
+      - name: rpt-data-cli rejects `db` without a driver
+        run: |
+          if cargo build -p rpt-data-cli --no-default-features --features db 2>/dev/null; then
+            echo "::error::--features db built without a driver; the compile_error! guard is gone"
+            exit 1
+          fi
+      # The renderer CLI's live-DB backends.
       - name: rpt-render-cli with no database drivers
         run: cargo clippy -p rpt-render-cli --no-default-features --all-targets -- -D warnings
       - name: rpt-render-cli with only PostgreSQL
@@ -297,7 +323,7 @@ jobs:
       - name: Build portable crates for wasm32
         run: >-
           cargo build --target wasm32-unknown-unknown
-          -p rpt-model -p rpt-pages -p rpt-layout -p rpt-data -p rpt-query
+          -p rpt-model -p rpt-pages -p rpt-layout -p rpt-data -p rpt-query -p rpt-datasource
           -p rpt-format-value -p rpt-kdl -p rpt-formula -p metafile
           -p rpt-text -p rpt-render -p rpt-render-pdf -p rpt-render-util
 
@@ -422,7 +448,7 @@ jobs:
           rustup component add llvm-tools-preview
           cargo install cargo-binutils --locked
       - name: Build
-        run: cargo build --release --target ${{ matrix.target }} -p rpt-cli -p rpt-render-cli
+        run: cargo build --release --target ${{ matrix.target }} -p rpt-cli -p rpt-data-cli -p rpt-render-cli
 
       # Split the debug info out rather than discarding it. `strip` alone would throw away the
       # symbols; this keeps them in a sidecar and records a .gnu_debuglink in the binary, so Rust's
@@ -435,7 +461,7 @@ jobs:
         run: |
           set -euo pipefail
           cd "target/${{ matrix.target }}/release"
-          for b in rpt rpt-render; do
+          for b in rpt rpt-data rpt-render; do
             rust-objcopy --only-keep-debug "$b" "$b.debug"
             rust-objcopy --strip-debug --strip-unneeded --add-gnu-debuglink="$b.debug" "$b"
             chmod 644 "$b.debug"
@@ -449,7 +475,7 @@ jobs:
         run: |
           set -euo pipefail
           cd "target/${{ matrix.target }}/release"
-          for b in rpt rpt-render; do
+          for b in rpt rpt-data rpt-render; do
             dsymutil "$b" -o "$b.dSYM"
             strip -x "$b"
           done
@@ -478,12 +504,12 @@ jobs:
           # code.
           cp README.md LICENSE THIRD-PARTY-NOTICES.md "$stage/"
           if [ "${{ runner.os }}" = "Windows" ]; then
-            cp "$bindir/rpt.exe" "$bindir/rpt-render.exe" "$stage/"
+            cp "$bindir/rpt.exe" "$bindir/rpt-data.exe" "$bindir/rpt-render.exe" "$stage/"
             (cd "$stage" && 7z a -tzip "$name.zip" ./* >/dev/null)
             mv "$stage/$name.zip" .
             archive="$name.zip"
           else
-            cp "$bindir/rpt" "$bindir/rpt-render" "$stage/"
+            cp "$bindir/rpt" "$bindir/rpt-data" "$bindir/rpt-render" "$stage/"
             tar -czf "$name.tar.gz" -C "$stage" .
             archive="$name.tar.gz"
           fi
@@ -507,9 +533,9 @@ jobs:
           # dependency tree, and this archive is downloaded on its own.
           cp LICENSE THIRD-PARTY-NOTICES.md "$stage/"
           case "${{ runner.os }}" in
-            Linux)   cp "$bindir"/rpt.debug "$bindir"/rpt-render.debug "$stage/" ;;
-            macOS)   cp -R "$bindir"/rpt.dSYM "$bindir"/rpt-render.dSYM "$stage/" ;;
-            Windows) cp "$bindir"/rpt.pdb "$bindir"/rpt_render.pdb "$stage/" 2>/dev/null || cp "$bindir"/*.pdb "$stage/" ;;
+            Linux)   cp "$bindir"/rpt.debug "$bindir"/rpt-data.debug "$bindir"/rpt-render.debug "$stage/" ;;
+            macOS)   cp -R "$bindir"/rpt.dSYM "$bindir"/rpt-data.dSYM "$bindir"/rpt-render.dSYM "$stage/" ;;
+            Windows) cp "$bindir"/rpt.pdb "$bindir"/rpt_data.pdb "$bindir"/rpt_render.pdb "$stage/" 2>/dev/null || cp "$bindir"/*.pdb "$stage/" ;;
           esac
           tar -czf "$name.tar.gz" -C "$stage" .
           echo "DEBUG_ARCHIVE=$name.tar.gz" >> "$GITHUB_ENV"

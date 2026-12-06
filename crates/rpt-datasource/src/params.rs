@@ -1,39 +1,41 @@
-//! Turn `--param Name=Value` CLI pairs into resolved [`Parameters`], coercing each value to the
-//! parameter's declared type and collapsing repeats of one name into a multi-value array.
-//! Extracted from `main.rs` so the coercion has its own unit tests.
+//! Parameter coercion: turn `Name=Value` pairs into resolved [`Parameters`], coercing each value
+//! to the parameter's declared type and collapsing repeats of one name into a multi-value array.
 
-use crate::error::RenderError;
+use crate::error::DatasourceError;
+use crate::event::FetchObserver;
 use rpt_data::{normalize_param_name, Parameters};
 use rpt_formula::eval::{Date, Time, Value};
-use rpt_reader::model::{
-    ParameterField, ParameterValue, ParameterValueKind as Vk, RangeBoundType, Report,
-};
+use rpt_model::{ParameterField, ParameterValue, ParameterValueKind as Vk, RangeBoundType, Report};
 
-use crate::applog::{Comp, Log};
-
-/// A coerced parameter and the declared/coerced type name, for logging what the render actually saw.
+/// A coerced parameter and its declared type name, for logging what the query/pipeline actually saw.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedParam {
+    /// Normalized parameter name.
     pub name: String,
+    /// Human-readable declared type (`"String"`, `"Number"`, `"Date"`, …).
     pub type_name: &'static str,
+    /// Debug representation of the coerced value.
     pub display: String,
 }
 
-/// A parameter the report declares — used to list what's expected when none were supplied.
+/// A parameter the report declares — used to list expected inputs when none were supplied.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeclaredParam {
+    /// Parameter field name as declared in the report.
     pub name: String,
+    /// Human-readable declared type.
     pub type_name: &'static str,
+    /// Whether the parameter prompt is optional.
     pub optional: bool,
+    /// Whether the parameter accepts multiple values.
     pub multi: bool,
 }
 
-/// The multi-line "no parameters supplied" warning: the report declares parameters but none were
-/// passed, so the render uses each parameter's default. Lists every declared parameter with its type
-/// and any `optional`/`multi-valued` flags. `declared` must be non-empty (the caller checks first).
-/// The logger indents the continuation lines under the message column.
+/// Format the multi-line "no parameters supplied" warning when a report declares parameters and the
+/// caller omitted them.
 pub fn missing_values_warning(declared: &[DeclaredParam]) -> String {
     let mut msg = format!(
-        "no parameters supplied; the report declares {} — rendering with defaults \
-         (set with -p Name=Value):",
+        "no parameters supplied; the report declares {} — using defaults (set with -p Name=Value):",
         declared.len()
     );
     for d in declared {
@@ -54,7 +56,7 @@ pub fn missing_values_warning(declared: &[DeclaredParam]) -> String {
     msg
 }
 
-/// The parameters the report declares, in declaration order (for the "expected inputs" listing).
+/// The parameters the report declares, in declaration order.
 pub fn declared(report: &Report) -> Vec<DeclaredParam> {
     report
         .data_definition
@@ -68,15 +70,18 @@ pub fn declared(report: &Report) -> Vec<DeclaredParam> {
         .collect()
 }
 
-/// Build [`Parameters`] from `Name=Value` pairs, logging (at NORMAL) the effective value of each and
-/// warning when a supplied name isn't declared by the report (usually a typo). Returns the params
-/// plus the resolved list for the caller's summary.
+/// Build [`Parameters`] from `Name=Value` pairs, reporting undeclared names through `observer` and
+/// binding any unsupplied declared parameters to their stored current/default values (or `Null`).
+///
+/// # Errors
+///
+/// Returns [`DatasourceError::Params`] if a value fails to coerce to its declared parameter type or
+/// if multiple values are supplied for a single-value parameter.
 pub fn build(
     report: &Report,
     raw: &[(String, String)],
-    log: &Log,
-) -> Result<(Parameters, Vec<ResolvedParam>), RenderError> {
-    // Group values by normalized name, preserving first-seen order.
+    observer: &dyn FetchObserver,
+) -> Result<(Parameters, Vec<ResolvedParam>), DatasourceError> {
     let mut grouped: Vec<(String, Vec<String>)> = Vec::new();
     for (name, value) in raw {
         let key = normalize_param_name(name);
@@ -96,12 +101,6 @@ pub fn build(
         let (kind, allow_multiple) = match &def {
             Some((_, pf)) => (pf.value_kind, pf.allow_multiple_values),
             None => {
-                // A parameter the report does not declare is almost always a typo — and unlike the
-                // pipeline's fail-open cases there is no correct behaviour to fall back to: the value
-                // cannot reach the render, so the output is for different criteria than the user
-                // asked for. Reported at ERROR severity so `-q` (errors only) cannot hide it from a
-                // scripted run; the render still proceeds, since the report's own defaults remain a
-                // defined result.
                 let declared: Vec<&str> = report
                     .data_definition
                     .parameter_fields()
@@ -118,7 +117,7 @@ pub fn build(
                     0 => " The report declares no parameters.".to_string(),
                     _ => format!(" The report declares: {}.", declared.join(", ")),
                 });
-                log.error_at(Comp::Entry, msg);
+                observer.error(&msg);
                 (Vk::StringParameter, false)
             }
         };
@@ -126,18 +125,19 @@ pub fn build(
             .iter()
             .map(|v| coerce(kind, v))
             .collect::<Result<Vec<Value>, String>>()
-            .map_err(|e| RenderError::Params(format!("parameter {key:?}: {e}")))?;
-        // A multi-value parameter is always an array (even with one value); a single-value parameter
-        // errors if given more than one.
+            .map_err(|e| DatasourceError::Params(format!("parameter {key:?}: {e}")))?;
         let value = if allow_multiple {
             Value::Array(coerced)
-        } else if coerced.len() == 1 {
-            coerced.into_iter().next().unwrap()
         } else {
-            return Err(RenderError::Params(format!(
-                "parameter {key:?} is single-value but {} values were given",
-                coerced.len()
-            )));
+            match <[Value; 1]>::try_from(coerced) {
+                Ok([single]) => single,
+                Err(coerced) => {
+                    return Err(DatasourceError::Params(format!(
+                        "parameter {key:?} is single-value but {} values were given",
+                        coerced.len()
+                    )));
+                }
+            }
         };
         resolved.push(ResolvedParam {
             name: key.clone(),
@@ -147,12 +147,6 @@ pub fn build(
         params.insert(key, value);
     }
 
-    // A declared parameter the caller did not supply binds to its stored value — the engine's
-    // current value if it has one, else its default value(s) — exactly as the engine does when a
-    // report is run accepting defaults. Selection/grouping formulas then filter on the defaults
-    // (and `HasValue({?Param})` reports true) rather than over-rendering every row. A parameter with
-    // no stored value binds to `Null` so the reference still resolves (rather than erroring as an
-    // unknown name) and `HasValue` reports false.
     for (fd, pf) in report.data_definition.parameter_fields() {
         let key = normalize_param_name(&fd.name);
         if params.contains_key(&key) {
@@ -164,15 +158,8 @@ pub fn build(
     Ok((params, resolved))
 }
 
-/// The value the engine binds for a declared parameter the caller left unset: its stored **current
-/// value** if it has one, else its stored **default value(s)**. Returns `None` when the parameter
-/// carries neither, so the reference stays `Null` (`HasValue` false). A multi-value parameter always
-/// yields a [`Value::Array`]; a range default yields a [`Value::Range`]. Values that fail to coerce
-/// to the declared kind are skipped (an all-unusable set yields `None`).
 fn stored_default(pf: &ParameterField) -> Option<Value> {
     let kind = pf.value_kind;
-    // The current value (last-used) wins over the default pick list, matching the SDK's effective
-    // -value resolution; fall back to the declared defaults.
     let source: &[ParameterValue] = if pf.has_current_value && !pf.current_values.is_empty() {
         &pf.current_values
     } else {
@@ -192,9 +179,6 @@ fn stored_default(pf: &ParameterField) -> Option<Value> {
     }
 }
 
-/// Coerce one stored [`ParameterValue`] to a [`Value`] of the declared kind: a discrete value maps
-/// through [`coerce`]; a range maps to a [`Value::Range`] with each end's inclusivity from its bound
-/// type. A *bounded* end that fails to coerce makes the whole range unusable.
 fn default_one(kind: Vk, pv: &ParameterValue) -> Option<Value> {
     match &pv.range {
         None => coerce(kind, &pv.value).ok(),
@@ -207,10 +191,6 @@ fn default_one(kind: Vk, pv: &ParameterValue) -> Option<Value> {
     }
 }
 
-/// One end of a stored range parameter value. `NoBound` is an **open** end: it stores no value, so
-/// it yields [`Value::Null`], which the evaluator reads as unbounded. Coercing the empty string it
-/// stores would fail for every non-string kind and discard the whole range — binding the parameter
-/// to `Null`, against which the selection formula keeps no record at all.
 fn range_end(kind: Vk, s: &str, bound: RangeBoundType) -> Option<Value> {
     match bound {
         RangeBoundType::NoBound => Some(Value::Null),
@@ -218,7 +198,6 @@ fn range_end(kind: Vk, s: &str, bound: RangeBoundType) -> Option<Value> {
     }
 }
 
-/// The declared kind's short name, for the parameter log line.
 fn kind_name(kind: Vk) -> &'static str {
     match kind {
         Vk::NumberParameter => "Number",
@@ -232,7 +211,6 @@ fn kind_name(kind: Vk) -> &'static str {
     }
 }
 
-/// Coerce one string value to a [`Value`] of the parameter's declared kind.
 fn coerce(kind: Vk, s: &str) -> Result<Value, String> {
     let parse_num = |s: &str| {
         s.trim()
@@ -255,12 +233,10 @@ fn coerce(kind: Vk, s: &str) -> Result<Value, String> {
                 .ok_or_else(|| format!("{s:?} is not a datetime (YYYY-MM-DDTHH:MM:SS)"))?;
             Ok(Value::DateTime(parse_date(d)?, parse_time(t)?))
         }
-        // StringParameter and any Other kind: pass through verbatim.
         _ => Ok(Value::Str(s.to_string())),
     }
 }
 
-/// Parse an ISO `YYYY-MM-DD` date.
 fn parse_date(s: &str) -> Result<Date, String> {
     let p: Vec<&str> = s.trim().split('-').collect();
     match p.as_slice() {
@@ -273,7 +249,6 @@ fn parse_date(s: &str) -> Result<Date, String> {
     }
 }
 
-/// Parse an ISO `HH:MM[:SS]` time.
 fn parse_time(s: &str) -> Result<Time, String> {
     let p: Vec<&str> = s.trim().split(':').collect();
     let get = |i: usize| p.get(i).unwrap_or(&"0").parse().map_err(|_| bad_time(s));
@@ -291,12 +266,6 @@ fn bad_time(s: &str) -> String {
     format!("{s:?} is not a time (expected HH:MM:SS)")
 }
 
-/// The declared name closest to `given`, when one is close enough to be a plausible typo.
-///
-/// Compared case-insensitively (the CLI already normalizes parameter names that way) and gated on a
-/// distance proportional to the name's length, so a genuinely different name is not "corrected" into
-/// an unrelated one — a wrong suggestion sends the user down the wrong path, which is worse than no
-/// suggestion.
 fn nearest<'a>(given: &str, declared: &[&'a str]) -> Option<&'a str> {
     let given = given.to_lowercase();
     let budget = (given.chars().count() / 3).max(1);
@@ -308,7 +277,6 @@ fn nearest<'a>(given: &str, declared: &[&'a str]) -> Option<&'a str> {
         .map(|(_, name)| name)
 }
 
-/// Levenshtein distance, single-row DP.
 fn edit_distance(a: &str, b: &str) -> usize {
     let b: Vec<char> = b.chars().collect();
     let mut prev: Vec<usize> = (0..=b.len()).collect();
@@ -329,7 +297,7 @@ mod range_default_tests {
     use super::{default_one, stored_default, Vk};
     use rpt_formula::eval::{eval, MapContext, Value};
     use rpt_formula::{parse, RefKind, Syntax};
-    use rpt_reader::model::{ParameterField, ParameterRange, ParameterValue, RangeBoundType};
+    use rpt_model::{ParameterField, ParameterRange, ParameterValue, RangeBoundType};
 
     fn range_value(
         lo: &str,
@@ -360,11 +328,8 @@ mod range_default_tests {
         }
     }
 
-    /// An end declared `NoBound` carries no value, so it binds `Null` — the evaluator's open end —
-    /// instead of discarding the whole range.
     #[test]
     fn an_open_range_end_binds_null_rather_than_discarding_the_range() {
-        // "over 10,000": exclusive lower bound, open above.
         let over_10k = range_value(
             "10000",
             "",
@@ -377,7 +342,6 @@ mod range_default_tests {
             (Value::Number(10_000.0), Value::Null, false, false)
         );
 
-        // Open below, inclusive upper bound.
         let up_to_100 = range_value(
             "",
             "100",
@@ -387,14 +351,11 @@ mod range_default_tests {
         let v = default_one(Vk::NumberParameter, &up_to_100).expect("half-open range is usable");
         assert_eq!(bounds(&v), (Value::Null, Value::Number(100.0), false, true));
 
-        // Open at both ends.
         let unbounded = range_value("", "", RangeBoundType::NoBound, RangeBoundType::NoBound);
         let v = default_one(Vk::NumberParameter, &unbounded).expect("unbounded range is usable");
         assert_eq!(bounds(&v), (Value::Null, Value::Null, false, false));
     }
 
-    /// A fully bounded range is unchanged: both ends coerce to the declared kind and keep their
-    /// inclusivity.
     #[test]
     fn a_closed_range_still_coerces_both_ends() {
         let closed = range_value(
@@ -409,8 +370,6 @@ mod range_default_tests {
             (Value::Currency(5.0), Value::Currency(150.0), true, true)
         );
 
-        // A bounded end that does not coerce still makes the range unusable — an unparseable bound
-        // is not silently widened to "no limit".
         let bad = range_value(
             "not-a-number",
             "150",
@@ -420,9 +379,6 @@ mod range_default_tests {
         assert_eq!(default_one(Vk::NumberParameter, &bad), None);
     }
 
-    /// The stored current value of a half-open range parameter reaches the formula engine and keeps
-    /// the records above the bound — the end-to-end shape of an unsupplied `{Field} = {?Param}`
-    /// selection. Binding `Null` instead keeps no record at all.
     #[test]
     fn a_half_open_current_value_selects_records_above_the_bound() {
         let pf = ParameterField {
@@ -480,7 +436,6 @@ mod suggestion_tests {
 
     #[test]
     fn an_unrelated_name_gets_no_suggestion() {
-        // A wrong suggestion is worse than none: it sends the user after the wrong parameter.
         let declared = ["Order_Amt_Range", "Region"];
         assert_eq!(nearest("customer_id", &declared), None);
         assert_eq!(nearest("x", &declared), None);

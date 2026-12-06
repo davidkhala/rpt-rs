@@ -12,6 +12,8 @@ members = [
     "crates/rpt-format-value",
     "crates/rpt-data",
     "crates/rpt-query",
+    "crates/rpt-datasource",
+    "apps/rpt-data-cli",
     "crates/rpt-layout",
     "crates/rpt-text",
     "crates/rpt-render",
@@ -86,6 +88,7 @@ rpt-pages = { path = "crates/rpt-pages" }
 rpt-format-value = { path = "crates/rpt-format-value" }
 rpt-data = { path = "crates/rpt-data" }
 rpt-query = { path = "crates/rpt-query" }
+rpt-datasource = { path = "crates/rpt-datasource" }
 rpt-db-postgres = { path = "crates/rpt-db-postgres" }
 rpt-db-sqlite = { path = "crates/rpt-db-sqlite" }
 rpt-db-mssql = { path = "crates/rpt-db-mssql" }

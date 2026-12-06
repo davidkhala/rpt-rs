@@ -6,7 +6,7 @@
 //! Companion to the `rpt` inspection/export CLI.
 //!
 //! This module doc is the authoritative usage contract; the [`USAGE`] string mirrors it for `--help`,
-//! and the per-module docs ([`datasource`], [`params`], [`locale`]) document the internals.
+//! and the per-module docs ([`locale`]) document the internals.
 //!
 //! ## Invocation
 //! ```text
@@ -19,10 +19,8 @@
 //! - `--list-fonts` — print the font library a render would use (face count, configured sources,
 //!   searched directories, generic mappings) and exit; needs no report. `-v` lists every face with
 //!   its path.
-//! - `--list-sources` — print the report's live data sources and the exact env var to set for each,
-//!   then exit without rendering.
 //! - `-p`, `--param Name=Value` — a report parameter; repeatable, and repeating one name builds a
-//!   multi-value parameter. Values are coerced to the declared type (see [`params`]).
+//!   multi-value parameter. Values are coerced to the declared type (via `rpt-datasource`).
 //! - `--locale <tag>` — locale for date/number formatting (e.g. `en-US`, `de-DE`).
 //! - `--font-dir <dir>` — directory of font files (`.ttf`/`.otf`/`.ttc`/`.otc`) to load for layout
 //!   and PDF embedding; repeatable.
@@ -52,7 +50,7 @@
 //! A single-server report reads `RPT_DB_URL`, falling back to `DATABASE_URL`. A report that spans
 //! multiple servers (via subreports) needs one URL per distinct server in `RPT_DB_URL_<SERVER>`,
 //! where `<SERVER>` is the server name upper-cased with non-alphanumerics turned to `_`. Run
-//! `--list-sources` to print the exact variable names for a report. (See [`datasource`].)
+//! `rpt-data sources <file>` to print the exact variable names for a report.
 //!
 //! ## Locale resolution
 //! Precedence: an explicit `--locale` overrides the host OS locale (`LC_ALL`/`LC_NUMERIC`/`LANG`),
@@ -118,21 +116,41 @@ compile_error!(
 );
 
 mod applog;
-mod datasource;
 mod error;
 mod locale;
 mod output;
-mod params;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
 use rpt_data::{EmptySource, RowSource, SavedDataSource};
+use rpt_datasource::{params, selection as ds_selection, sources as ds_sources};
 
 use error::RenderError;
 
 use applog::{Comp, Level, Log};
+
+/// Adapts `rpt_datasource::FetchObserver` to `rpt-render`'s leveled stderr logger.
+struct LogObserver<'a>(&'a Log, Comp);
+
+impl rpt_datasource::FetchObserver for LogObserver<'_> {
+    fn is_verbose(&self) -> bool {
+        self.0.is_verbose()
+    }
+    fn info(&self, msg: &str) {
+        self.0.info(self.1, msg);
+    }
+    fn detail(&self, msg: &str) {
+        self.0.detail(self.1, msg);
+    }
+    fn warn(&self, msg: &str) {
+        self.0.warn(self.1, msg);
+    }
+    fn error(&self, msg: &str) {
+        self.0.error_at(self.1, msg);
+    }
+}
 
 /// The `-V`/`--version` line. The version comes from `[workspace.package] version` in the root
 /// manifest, which every crate inherits and Cargo exposes to the build as `CARGO_PKG_VERSION`, so
@@ -159,9 +177,7 @@ DATASOURCE (default: the report's saved data if present, else empty):
         --saved            use the report's embedded saved data
         --db               fetch rows live (main report + subreports) from the database URL(s) in
                            the environment (see DATABASE CONFIGURATION). The URL scheme selects the
-                           backend.
-        --list-sources     print the report's live data sources and the exact env var to set for
-                           each, then exit (no render). Use this to discover what `--db` needs.
+                           backend. Use `rpt-data sources <file>` to discover what `--db` needs.
         --list-fonts       print the font library a render would use — how many faces, where they
                            came from, which directories were searched, and what the sans-serif /
                            serif / monospace generics resolve to — then exit. Needs no <file.rpt>.
@@ -305,10 +321,10 @@ DATABASE CONFIGURATION (--db):
     MULTIPLE CONNECTIONS:
         A report (with its subreports) can read from more than one server. Each distinct SERVER gets
         its own variable, RPT_DB_URL_<SERVER>, where <SERVER> is the server name upper-cased with
-        non-alphanumerics turned to '_'. Run `--list-sources` to print the exact names for a report:
+        non-alphanumerics turned to '_'. Run `rpt-data sources <file>` to print the exact names:
 
-            $ rpt-render report.rpt --list-sources
-            report.rpt: reads from 2 data source(s). Set a connection URL for each:
+            $ rpt-data sources report.rpt
+            report.rpt: reads from 2 live data source(s). Set a connection URL for each:
               sales-db/sales [ODBC (RDO)] (12 tables)
                 export RPT_DB_URL_SALES_DB='postgres://user:pass@host:5432/dbname'
               hr-db/hr [ODBC (RDO)] (3 tables)
@@ -400,49 +416,6 @@ fn with_paper(
     report
 }
 
-/// A `--selection` value, checked as Crystal syntax up front: a formula that does not parse would
-/// otherwise fail on every record and silently drop them all.
-fn check_selection(formula: &str) -> Result<String, String> {
-    let formula = formula.trim();
-    if formula.is_empty() {
-        return Err("--selection: the formula is empty".to_string());
-    }
-    let (_, diagnostics) = rpt_formula::parse(formula, rpt_formula::Syntax::Crystal);
-    match diagnostics.first() {
-        None => Ok(formula.to_string()),
-        Some(d) => Err(format!(
-            "--selection: not a valid Crystal formula: {}",
-            d.message
-        )),
-    }
-}
-
-/// `selection` ANDed onto `stored` (or standing alone when there is none).
-fn and_selection(
-    stored: Option<rpt_reader::model::Formula>,
-    selection: &str,
-) -> Option<rpt_reader::model::Formula> {
-    let combined = match stored.map(|f| f.0).filter(|f| !f.trim().is_empty()) {
-        Some(stored) => format!("({stored}) and ({selection})"),
-        None => selection.to_string(),
-    };
-    Some(rpt_reader::model::Formula(combined))
-}
-
-/// `report` with `selection` ANDed onto its record-selection formula, which a live fetch (`--db`) and the
-/// per-record filter read, and onto its saved-data selection, the local filter the engine applies to rows
-/// that were already selected when they were saved (embedded saved data). One change covers both sources.
-fn with_selection(
-    report: &rpt_reader::model::Report,
-    selection: &str,
-) -> rpt_reader::model::Report {
-    let mut report = report.clone();
-    let dd = &mut report.data_definition;
-    dd.record_selection = and_selection(dd.record_selection.take(), selection);
-    dd.saved_data_filter = and_selection(dd.saved_data_filter.take(), selection);
-    report
-}
-
 /// The parsed command line.
 struct Cli {
     input: String,
@@ -456,8 +429,6 @@ struct Cli {
     output: Option<String>,
     level: Level,
 
-    /// `--list-sources`: print the report's live data sources + the env var to set for each, then exit.
-    list_sources: bool,
     /// `--font-dir <dir>`: directories scanned for fonts, repeatable.
     font_dirs: Vec<PathBuf>,
     /// `--font <file>`: individual font files loaded directly, repeatable.
@@ -711,7 +682,7 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             log.error(error::full_chain(&err));
-            // The actionable detail the driver offered — the failing statement, the `rpt sql` pointer —
+            // The actionable detail the driver offered — the failing statement, the schema-mismatch note —
             // printed under the message rather than crammed into it.
             if let Some(hint) = err.hint() {
                 log.error(hint);
@@ -726,7 +697,6 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Cli>, String>
     let mut input: Option<String> = None;
     let mut mode_saved = false;
     let mut mode_db = false;
-    let mut list_sources = false;
     let mut list_fonts = false;
     let mut params: Vec<(String, String)> = Vec::new();
     let mut locale: Option<String> = None;
@@ -761,7 +731,6 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Cli>, String>
             }
             "--saved" => mode_saved = true,
             "--db" => mode_db = true,
-            "--list-sources" => list_sources = true,
             "--list-fonts" => list_fonts = true,
             "-p" | "--param" => {
                 let p = take("--param")?;
@@ -772,7 +741,12 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Cli>, String>
             }
             "--locale" => locale = Some(take("--locale")?),
             "--paper" => paper = Some(parse_paper(&take("--paper")?)?),
-            "--selection" => selection = Some(check_selection(&take("--selection")?)?),
+            "--selection" => {
+                selection = Some(
+                    ds_selection::check_selection(&take("--selection")?)
+                        .map_err(|e| e.to_string())?,
+                )
+            }
             "--font-dir" => font_dirs.push(PathBuf::from(take("--font-dir")?)),
             "--font" => font_files.push(PathBuf::from(take("--font")?)),
             "--system-fonts" => system_fonts = true,
@@ -809,7 +783,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Cli>, String>
     }
 
     // `--list-fonts` answers "what faces does this font config load", which is not a question about
-    // a report — so it prints and exits before the input is required, unlike `--list-sources`.
+    // a report — so it prints and exits before the input is required.
     if list_fonts {
         validate_font_paths(&font_dirs, &font_files).map_err(|e| e.to_string())?;
         let source = rpt_render::FontSource {
@@ -864,7 +838,6 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Cli>, String>
         selection,
         output,
         level,
-        list_sources,
         font_dirs,
         font_files,
         system_fonts,
@@ -889,7 +862,7 @@ fn run(cli: &Cli, log: &Log) -> Result<(), RenderError> {
         report = &paper_report;
     }
     if let Some(selection) = &cli.selection {
-        selected_report = with_selection(report, selection);
+        selected_report = ds_selection::with_selection(report, selection);
         report = &selected_report;
     }
 
@@ -897,12 +870,6 @@ fn run(cli: &Cli, log: &Log) -> Result<(), RenderError> {
     // otherwise render as a confident-looking page with content silently missing.
     if let Some(w) = rpt.decode_coverage().warning() {
         log.warn(Comp::Decode, w);
-    }
-
-    // `--list-sources`: print the report's live sources + the exact env var for each, then exit
-    // (before any render-prep logging, so the listing stands alone).
-    if cli.list_sources {
-        return list_sources(&cli.input, report);
     }
 
     // Resolve output destination + format first, so we can report them up front.
@@ -999,11 +966,13 @@ fn run(cli: &Cli, log: &Log) -> Result<(), RenderError> {
     #[cfg(feature = "db")]
     let live_scope;
     #[cfg(feature = "db")]
+    let live_observer = LogObserver(log, Comp::Data);
+    #[cfg(feature = "db")]
     let scope_data: Option<&dyn rpt_render::ScopeData> = match &rows.resolver {
         Some(r) => {
-            live_scope = datasource::LiveScopeData {
+            live_scope = rpt_datasource::live::LiveScopeData {
                 resolver: r,
-                log,
+                observer: &live_observer,
                 params: &dataset.params,
                 report_label: &rows.report_label,
                 cache: Default::default(),
@@ -1167,7 +1136,8 @@ fn report_parameters(
     cli: &Cli,
     log: &Log,
 ) -> Result<rpt_data::Parameters, RenderError> {
-    let (parameters, resolved) = params::build(report, &cli.params, log)?;
+    let observer = LogObserver(log, Comp::Entry);
+    let (parameters, resolved) = params::build(report, &cli.params, &observer)?;
     if resolved.is_empty() {
         let declared = params::declared(report);
         if declared.is_empty() {
@@ -1187,12 +1157,12 @@ fn report_parameters(
 }
 
 /// The resolved main-scope row source, plus (on the `--db` path) the connection resolver and report
-/// label that also feed each subreport scope its live rows via [`datasource::LiveScopeData`].
+/// label that also feed each subreport scope its live rows via [`rpt_datasource::live::LiveScopeData`].
 struct ResolvedRows {
     source: Box<dyn RowSource>,
     /// The live-connection resolver, `Some` only on the `--db` path; drives the subreport live fetches.
     #[cfg(feature = "db")]
-    resolver: Option<datasource::Resolver>,
+    resolver: Option<rpt_datasource::live::Resolver>,
     /// The report's file name, tagged into every SQL sent to the DB (query-log provenance).
     #[cfg(feature = "db")]
     report_label: String,
@@ -1212,7 +1182,7 @@ fn resolve_rows(
     let _ = parameters;
 
     // Always enumerate the report's data sources so the user sees what it reads from.
-    let sources = datasource::enumerate(report);
+    let sources = ds_sources::enumerate(report);
     if sources.iter().any(|s| s.needs_credentials()) {
         log.info(
             Comp::Data,
@@ -1238,7 +1208,7 @@ fn resolve_rows(
             #[cfg(feature = "db")]
             {
                 // Validate that every source has a connection URL BEFORE fetching or rendering.
-                let resolver = datasource::Resolver::build(report)?;
+                let resolver = rpt_datasource::live::Resolver::build(report)?;
                 let selection = report
                     .data_definition
                     .record_selection
@@ -1251,17 +1221,18 @@ fn resolve_rows(
                     .sql_expression_fields()
                     .map(|(f, x)| (f.name.clone(), x.text.clone()))
                     .collect();
-                let inputs = datasource::FetchInputs {
+                let inputs = rpt_datasource::live::FetchInputs {
                     selection,
                     sql_exprs: &sql_exprs,
                     params: parameters,
                 };
-                let source = datasource::fetch_scope(
+                let observer = LogObserver(log, Comp::Data);
+                let source = rpt_datasource::live::fetch_scope(
                     report,
                     &inputs,
                     &resolver,
-                    log,
-                    Some(&datasource::scope_comment(&report_label, "main")),
+                    &observer,
+                    Some(&rpt_datasource::live::scope_comment(&report_label, "main")),
                 )?;
                 Ok(ResolvedRows {
                     source,
@@ -1272,9 +1243,11 @@ fn resolve_rows(
             #[cfg(not(feature = "db"))]
             {
                 Err(RenderError::Datasource(
-                    "--db requested, but this build has no database drivers compiled in \
-                            (rebuild with --features db-postgres, db-sqlite and/or db-mssql)"
-                        .to_string(),
+                    rpt_datasource::DatasourceError::Datasource(
+                        "--db requested, but this build has no database drivers compiled in \
+                         (rebuild with --features db-postgres, db-sqlite and/or db-mssql)"
+                            .to_string(),
+                    ),
                 ))
             }
         }
@@ -1316,35 +1289,18 @@ fn resolve_rows(
     }
 }
 
-/// Print the report's live data sources and the exact environment variable to set for each (keyed by
-/// server), so running `--db` is unambiguous. Writes to stdout (this is the command's output).
-fn list_sources(input: &str, report: &rpt_reader::model::Report) -> Result<(), RenderError> {
-    let sources = datasource::credential_sources(&datasource::enumerate(report));
-    if sources.is_empty() {
-        println!("{input}: no live database sources (saved-data / field-definitions only).");
-        return Ok(());
-    }
-    println!(
-        "{input}: reads from {} data source(s). Set a connection URL for each in the environment:\n",
-        sources.len()
-    );
-    for s in &sources {
-        println!("  {}", s.describe());
-        println!(
-            "    export {}='postgres://user:pass@host:5432/dbname'",
-            s.env_var()
-        );
-    }
-    if sources.len() == 1 {
-        println!("\n(a single-source report also accepts the generic RPT_DB_URL / DATABASE_URL.)");
-    }
-    println!("\nThen render with:  rpt-render {input} --db -o out.pdf");
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `--list-sources` moved to `rpt-data sources`; `rpt-render` must reject it as unknown.
+    #[test]
+    fn the_list_sources_flag_is_gone() {
+        let err = parse_args(["r.rpt", "--list-sources"].iter().map(|s| s.to_string()))
+            .err()
+            .expect("--list-sources must be rejected");
+        assert!(err.contains("list-sources"), "{err}");
+    }
 
     fn cli(args: &[&str]) -> Cli {
         parse_args(args.iter().map(|s| s.to_string()))
@@ -1415,13 +1371,13 @@ mod tests {
     fn selection_is_anded_with_the_reports_own() {
         use rpt_reader::model::{Formula, Report};
         let mut report = Report::default();
-        let alone = with_selection(&report, "{t.x} = 1");
+        let alone = ds_selection::with_selection(&report, "{t.x} = 1");
         assert_eq!(
             alone.data_definition.record_selection,
             Some(Formula("{t.x} = 1".into()))
         );
         report.data_definition.record_selection = Some(Formula("{t.y} > 5".into()));
-        let both = with_selection(&report, "{t.x} = 1");
+        let both = ds_selection::with_selection(&report, "{t.x} = 1");
         assert_eq!(
             both.data_definition.record_selection,
             Some(Formula("({t.y} > 5) and ({t.x} = 1)".into()))

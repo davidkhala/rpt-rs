@@ -17,30 +17,9 @@ pub enum RenderError {
     /// Opening or decoding the `.rpt` failed.
     #[error(transparent)]
     Rpt(#[from] rpt_reader::Error),
-    /// Resolving the datasource failed: a connection URL's scheme/format, a missing connection URL,
-    /// an unimplemented driver, or a scope with no live table. A synthesized, descriptive message
-    /// (there is no underlying error to chain).
-    #[error("datasource error: {0}")]
-    Datasource(String),
-    /// A report parameter value could not be coerced to its declared type.
-    #[error("parameter error: {0}")]
-    Params(String),
-    /// A database driver failed (connection, healthcheck, or query). Carries the driver's own error
-    /// as the source, so the cause chain survives rather than being flattened to a string. Only a
-    /// driver raises it, so a DB-free build has no way to reach this state and does not carry it.
-    #[cfg(feature = "db")]
-    #[error("{context}")]
-    Db {
-        /// What was being attempted.
-        context: String,
-        /// The driver's error.
-        #[source]
-        source: Box<dyn Error + Send + Sync>,
-        /// Extra lines a reporter prints *beneath* the message — the failing statement, and the
-        /// pointer at `rpt sql` when a table or column is missing. Several lines long, so they are
-        /// kept out of `Display` and the one-line cause chain stays one line.
-        hint: Option<String>,
-    },
+    /// Resolving a datasource, coercing parameters, validating selection, or running a live query failed.
+    #[error(transparent)]
+    Datasource(#[from] rpt_datasource::DatasourceError),
     /// Writing the rendered output to a file or stdout failed. Carries the underlying I/O error.
     #[error("{0}")]
     Io(String, #[source] std::io::Error),
@@ -63,61 +42,12 @@ pub enum RenderError {
 }
 
 impl RenderError {
-    /// Name the data source this failure happened against.
-    ///
-    /// A report plus its subreports can read from several servers, each configured by its own
-    /// `RPT_DB_URL_<SERVER>`; without this a runtime failure does not say which one is wrong. Applied
-    /// at the dispatch boundary, which is where the server key is known — the driver itself only sees
-    /// a URL.
-    #[cfg(feature = "db")]
-    #[must_use]
-    pub fn against_source(mut self, label: &str) -> RenderError {
-        if let RenderError::Db { context, .. } = &mut self {
-            *context = format!("{context} from data source `{label}`");
-        }
-        self
-    }
-
     /// Extra lines a reporter should print beneath this error's message, if it carries any.
     pub fn hint(&self) -> Option<&str> {
         match self {
-            #[cfg(feature = "db")]
-            RenderError::Db { hint, .. } => hint.as_deref(),
+            RenderError::Datasource(e) => e.hint(),
             RenderError::Conformance { hint, .. } => Some(hint),
             _ => None,
-        }
-    }
-}
-
-#[cfg(feature = "db-postgres")]
-impl From<rpt_db_postgres::DbError> for RenderError {
-    fn from(e: rpt_db_postgres::DbError) -> RenderError {
-        RenderError::Db {
-            context: "database error".to_string(),
-            hint: e.hint(),
-            source: Box::new(e),
-        }
-    }
-}
-
-#[cfg(feature = "db-mssql")]
-impl From<rpt_db_mssql::DbError> for RenderError {
-    fn from(e: rpt_db_mssql::DbError) -> RenderError {
-        RenderError::Db {
-            context: "database error".to_string(),
-            hint: e.hint(),
-            source: Box::new(e),
-        }
-    }
-}
-
-#[cfg(feature = "db-sqlite")]
-impl From<rpt_db_sqlite::DbError> for RenderError {
-    fn from(e: rpt_db_sqlite::DbError) -> RenderError {
-        RenderError::Db {
-            context: "database error".to_string(),
-            hint: e.hint(),
-            source: Box::new(e),
         }
     }
 }
