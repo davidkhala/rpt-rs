@@ -18,72 +18,67 @@ use crate::FontSource;
 /// Default leading as a multiple of the em, until we read the font's real ascent+descent+line-gap.
 const DEFAULT_LEADING: f32 = 1.2;
 
-/// Configures where fonts are sourced. Resolution priority is **local dirs first** (so a deployment
-/// can pin a report's exact fonts — e.g. drop `Rubik` into a `fonts/` dir — without touching the
-/// system), then the OS font registry, then the **bundled Liberation fallback** (always loaded, so a
-/// named-but-absent font resolves to a metric-compatible face and rendering never fails for lack of
-/// fonts — see the `bundled` module), and finally cosmic-text's per-glyph fallback.
+/// Configures where fonts are sourced. Resolution priority is **explicit files / in-memory bytes
+/// first**, then **local dirs**, and finally (if [`use_system_fonts`](Self::use_system_fonts) is
+/// `true`) the **OS font registry**. No fonts are bundled or implicitly scanned by default.
 #[derive(Debug, Clone, Default)]
 pub struct FontProvider {
-    /// Extra directories scanned for fonts, highest priority. Loaded in order.
+    /// Extra directories scanned for fonts. Loaded in order.
     pub local_dirs: Vec<PathBuf>,
-    /// Whether to also load the OS-installed fonts (native only; ignore on WASM).
+    /// Individual font files to load, highest priority. Loaded in order.
+    pub files: Vec<PathBuf>,
+    /// Raw font bytes loaded directly in memory.
+    pub bytes: Vec<Vec<u8>>,
+    /// Whether to also load the OS-installed fonts (native only; ignored on WASM).
     pub use_system_fonts: bool,
 }
 
 impl FontProvider {
-    /// OS fonts only (the common native default).
+    /// OS fonts only (`use_system_fonts = true`).
     pub fn system() -> FontProvider {
         FontProvider {
-            local_dirs: Vec::new(),
             use_system_fonts: true,
+            ..FontProvider::default()
         }
     }
 
-    /// The bundled fallback faces only — no OS fonts, no local dirs. Every family a report names
-    /// resolves through the generic defaults to a compiled-in Liberation face, so the same report
-    /// lays out **identically on every machine**. That makes it the right stack for a WASM host with
-    /// no font registry, a minimal container, and any render whose geometry is compared against a
-    /// committed baseline (where a difference in the host's installed faces would otherwise read as
-    /// a layout regression).
-    pub fn bundled() -> FontProvider {
-        FontProvider {
-            local_dirs: Vec::new(),
-            use_system_fonts: false,
-        }
-    }
-
-    /// The provider a [`FontSource`] names — the metrics-side counterpart of [`FontSource::load`], so
-    /// one value configures both halves of the font stack (the faces layout measures with and the
+    /// The provider a [`FontSource`] describes — the metrics-side counterpart of [`FontSource::load`],
+    /// so one value configures both halves of the font stack (the faces layout measures with and the
     /// faces a backend embeds) and they cannot drift apart.
-    pub fn from_source(source: FontSource) -> FontProvider {
-        match source {
-            FontSource::System => FontProvider::system(),
-            FontSource::Bundled => FontProvider::bundled(),
+    pub fn from_source(source: &FontSource) -> FontProvider {
+        FontProvider {
+            local_dirs: source.dirs.clone(),
+            files: source.files.clone(),
+            bytes: source.bytes.clone(),
+            use_system_fonts: source.use_system_fonts,
         }
     }
 
-    /// Local override dirs plus the OS fonts (the recommended deployment default: pinned report
-    /// fonts win, but the system library is still available).
+    /// Local font directories only (no OS font scan).
     pub fn from_font_dirs(dirs: impl IntoIterator<Item = PathBuf>) -> FontProvider {
         FontProvider {
             local_dirs: dirs.into_iter().collect(),
-            use_system_fonts: true,
+            ..FontProvider::default()
+        }
+    }
+
+    /// A single font file only (no OS font scan).
+    pub fn from_font_file(file: impl Into<PathBuf>) -> FontProvider {
+        FontProvider {
+            files: vec![file.into()],
+            ..FontProvider::default()
         }
     }
 
     fn into_font_system(self) -> FontSystem {
-        // Build the db with the **local dirs first**, then the OS fonts: fontdb resolves a family to
-        // the first matching face in insertion order, so a pinned report font shadows a same-named
-        // system font (a true override) rather than merely filling gaps.
         let mut db = cosmic_text::fontdb::Database::new();
-        for dir in &self.local_dirs {
-            db.load_fonts_dir(dir);
+        FontSource {
+            dirs: self.local_dirs,
+            files: self.files,
+            bytes: self.bytes,
+            use_system_fonts: self.use_system_fonts,
         }
-        if self.use_system_fonts {
-            db.load_system_fonts();
-        }
-        crate::bundled::register_fallback(&mut db);
+        .populate_db(&mut db);
         FontSystem::new_with_locale_and_db(detect_locale(), db)
     }
 }
@@ -126,10 +121,9 @@ impl FontKey {
 pub struct CosmicLayout {
     font_system: RefCell<FontSystem>,
     /// Lowercased family names actually present in the DB. A requested family that is **not** here
-    /// resolves through the sans-serif generic (the metric-compatible bundled Liberation) rather than
-    /// letting cosmic-text's built-in per-script fallback list pick an arbitrary loaded sans (e.g. the
-    /// bundled DejaVu symbol face) — which would break Arial/Times metric-compatibility. The symbol
-    /// face is still reached, but only through per-glyph coverage fallback for glyphs Liberation lacks.
+    /// resolves through the configured generic family rather than letting cosmic-text's built-in
+    /// per-script fallback list pick an arbitrary loaded sans (e.g. a DejaVu symbol face). The symbol
+    /// face is still reached, but only through per-glyph coverage fallback for glyphs the primary lacks.
     known_families: HashSet<String>,
     /// Memoized `(line_height_twips, ascent_twips)` per [`FontKey`], computed lazily on first use.
     metrics_cache: RefCell<HashMap<FontKey, (f64, f64)>>,
@@ -175,8 +169,8 @@ impl CosmicLayout {
         // set_size/set_text just store config in 0.19; shape_until_scroll does the shaping with fonts.
         buffer.set_size(max_width_pt, None);
         // A known family shapes by name; an absent one goes through the generic its name implies, so
-        // it lands on the DB's metric-compatible Liberation face for that class — NOT cosmic-text's
-        // built-in per-script list, which would pick an arbitrary loaded sans (the bundled DejaVu
+        // it lands on the DB's configured generic face for that class — NOT cosmic-text's
+        // built-in per-script list, which would pick an arbitrary loaded sans (a DejaVu
         // symbol face, say) and lose metric compatibility entirely. Per-glyph fallback still covers
         // glyphs the chosen face lacks.
         let family = if self.known_families.contains(&font.family.to_lowercase()) {
@@ -278,14 +272,17 @@ impl TextLayout for CosmicLayout {
 
     fn substituted_chars(&self, text: &str, font: &FontSpec) -> String {
         // Resolve the primary face for the requested family (same query FontDb uses on the backend
-        // side), then report every char that face lacks — those render through the shared symbol
-        // fallback (DejaVu, registered on the same path). Deterministic and font-DB-driven, so the
-        // reported set matches what the physical backends actually substitute.
+        // side), then report every char that face lacks — those render through a fallback face.
+        // Deterministic and font-DB-driven, so the reported set matches what the physical backends
+        // actually substitute.
         use cosmic_text::fontdb::{Family, Query, Stretch, Style, Weight};
         let fs = self.font_system.borrow();
         let db = fs.db();
         let primary = db.query(&Query {
-            families: &[Family::Name(&font.family), Family::SansSerif],
+            families: &[
+                Family::Name(&font.family),
+                crate::font_db::generic_fallback(&font.family),
+            ],
             weight: if font.bold {
                 Weight::BOLD
             } else {
@@ -319,6 +316,9 @@ impl TextLayout for CosmicLayout {
     }
 
     fn wrap(&self, text: &str, max_width: f64, font: &FontSpec) -> Vec<String> {
+        if self.known_families.is_empty() {
+            return text.split('\n').map(str::to_string).collect();
+        }
         let max_width_pt = (max_width / TWIPS_PER_PT) as f32;
         let buffer = self.shaped(text, font, Some(max_width_pt));
         // Each layout run is one visual (wrapped) line; reconstruct its text from the glyph byte
@@ -345,6 +345,12 @@ impl TextLayout for CosmicLayout {
 mod tests {
     use super::*;
 
+    fn fixture_layout() -> CosmicLayout {
+        CosmicLayout::new(FontProvider::from_font_dirs([
+            rpt_test_support::fixture_fonts_dir(),
+        ]))
+    }
+
     fn font(size: f32) -> FontSpec {
         FontSpec {
             size_pt: size,
@@ -353,8 +359,18 @@ mod tests {
     }
 
     #[test]
+    fn default_provider_loads_no_fonts() {
+        let m = CosmicLayout::new(FontProvider::default());
+        assert!(m.known_families.is_empty());
+        assert_eq!(
+            m.wrap("alpha\nbeta", 100_000.0, &font(12.0)),
+            vec!["alpha", "beta"]
+        );
+    }
+
+    #[test]
     fn measures_wider_for_more_text() {
-        let m = CosmicLayout::with_system_fonts();
+        let m = fixture_layout();
         let narrow = m.width_twips("i", &font(12.0));
         let wide = m.width_twips("WWWWWWWWWW", &font(12.0));
         assert!(wide > narrow, "W-run should be wider than a single i");
@@ -363,7 +379,7 @@ mod tests {
 
     #[test]
     fn wraps_long_text_to_multiple_lines() {
-        let m = CosmicLayout::with_system_fonts();
+        let m = fixture_layout();
         let text = "the quick brown fox jumps over the lazy dog many times";
         let lines = m.wrap(text, 1500.0, &font(12.0));
         assert!(lines.len() > 1, "expected wrapping, got {lines:?}");
@@ -377,21 +393,23 @@ mod tests {
 
     #[test]
     fn explicit_newlines_break() {
-        let m = CosmicLayout::with_system_fonts();
+        let m = fixture_layout();
         let lines = m.wrap("alpha\nbeta", 100_000.0, &font(12.0));
         assert_eq!(lines.len(), 2, "hard newline splits: {lines:?}");
     }
 
     #[test]
-    fn bundled_fonts_are_a_guaranteed_fallback_without_system_fonts() {
-        // No system fonts and no local dirs → only the bundled Liberation set is available.
-        let m = CosmicLayout::new(FontProvider {
-            local_dirs: vec![],
-            use_system_fonts: false,
-        });
-        // A report names "Arial" (not present here). It must resolve through the sans-serif generic
-        // default to the bundled Liberation Sans and shape real glyphs — same width as naming the
-        // bundled family directly (proving the fallback, not just notdef boxes).
+    fn single_file_provider_shapes_any_family() {
+        let m = CosmicLayout::new(FontProvider::from_font_file(
+            rpt_test_support::fixture_fonts_dir().join("LiberationSans-Regular.ttf"),
+        ));
+        let w = m.width_twips("Hello World", &font(12.0));
+        assert!(w > 0.0, "single-file font shapes glyphs: {w}");
+    }
+
+    #[test]
+    fn dir_fonts_resolve_without_system_fonts() {
+        let m = fixture_layout();
         let arial = FontSpec {
             family: "Arial".into(),
             ..font(12.0)
@@ -404,24 +422,17 @@ mod tests {
         let w_lib = m.width_twips("Hello World", &liberation);
         assert!(
             w_arial > 0.0,
-            "render never fails for lack of fonts: {w_arial}"
+            "render never fails when font dir is supplied: {w_arial}"
         );
         assert_eq!(
             w_arial, w_lib,
-            "unmatched 'Arial' falls back to the bundled Liberation Sans"
+            "unmatched 'Arial' falls back to Liberation Sans"
         );
     }
 
     #[test]
     fn symbol_fallback_converges_with_the_backends() {
-        // Measurement must fall back to the SAME bundled symbol face the
-        // physical backends render with, so summed advances agree and text after a symbol stays put.
-        // With only the bundled set loaded, ⚠ in "Arial" measures identically to naming DejaVu Sans
-        // directly — proving cosmic-text's per-glyph fallback lands on the bundled DejaVu.
-        let m = CosmicLayout::new(FontProvider {
-            local_dirs: vec![],
-            use_system_fonts: false,
-        });
+        let m = fixture_layout();
         let arial = FontSpec {
             family: "Arial".into(),
             ..font(12.0)
@@ -435,16 +446,13 @@ mod tests {
         assert!(w_arial > 0.0, "⚠ shapes to a real glyph, not tofu");
         assert_eq!(
             w_arial, w_dejavu,
-            "⚠ in Arial falls back to the same bundled DejaVu face used by the backends"
+            "⚠ in Arial falls back to the same DejaVu face used by the backends"
         );
     }
 
     #[test]
     fn substituted_chars_reports_only_uncovered_glyphs() {
-        let m = CosmicLayout::new(FontProvider {
-            local_dirs: vec![],
-            use_system_fonts: false,
-        });
+        let m = fixture_layout();
         let arial = FontSpec {
             family: "Arial".into(),
             ..font(12.0)
@@ -460,25 +468,23 @@ mod tests {
 
     #[test]
     fn metrics_are_stable_and_deterministic_across_the_cache() {
-        // The per-FontSpec metrics cache is pure memoization: repeated calls and a fresh instance
-        // must return bit-identical values (the guarantee the render gate relies on).
         let f = FontSpec {
             family: "Arial".into(),
             bold: true,
             ..font(11.5)
         };
-        let a = CosmicLayout::with_system_fonts();
+        let a = fixture_layout();
         let first = (a.line_height_twips(&f), a.ascent_twips(&f));
         let second = (a.line_height_twips(&f), a.ascent_twips(&f));
         assert_eq!(first, second, "cached call returns identical values");
-        let b = CosmicLayout::with_system_fonts();
+        let b = fixture_layout();
         let fresh = (b.line_height_twips(&f), b.ascent_twips(&f));
         assert_eq!(first, fresh, "resolution is deterministic across instances");
     }
 
     #[test]
     fn line_height_is_font_derived_and_scales() {
-        let m = CosmicLayout::with_system_fonts();
+        let m = fixture_layout();
         let h10 = m.line_height_twips(&font(10.0));
         let h20 = m.line_height_twips(&font(20.0));
         let em10 = 10.0 * TWIPS_PER_PT; // 10pt em = 200 twips

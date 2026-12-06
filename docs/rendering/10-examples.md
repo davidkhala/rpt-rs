@@ -10,29 +10,30 @@ The facade and free functions live in the `rpt-render` crate. Examples that open
 model types) and `rpt-formula` (the `Value` type); the error-handling example uses `rpt-pages` (`Severity`). Add
 whichever you use to your `Cargo.toml`.
 
-## Load and render, zero-config
+## Load and render
 
 [`ReportDocument`](https://docs.rs/rpt-render) is the SDK-shaped facade: one object that loads a report, holds its
-decoded model, and exports it. The zero-config exporters (`to_pdf` / `export_pdf_to_disk`) render from the report's
-**saved data** (or, with none, just the static header/footer bands); `to_pdf` cannot fail, and
+decoded model, and exports it. The exporters (`to_pdf` / `export_pdf_to_disk`) take a `&FontSource` and render from the
+report's **saved data** (or, with none, just the static header/footer bands); `to_pdf` cannot fail, and
 `export_pdf_to_disk` fails only on the write.
 
 ```rust
-use rpt_render::ReportDocument;
+use rpt_render::{FontSource, ReportDocument};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let doc = ReportDocument::load("report.rpt")?;
+    let fonts = FontSource::from_dir("./fonts");
 
     // Inspect the decoded model.
     let report = doc.report();
     println!("{} areas", report.report_definition.areas.len());
 
-    // Zero-config export — rendering itself is infallible.
-    let pdf: Vec<u8> = doc.to_pdf();
+    // Render using the supplied font directory — rendering itself is infallible.
+    let pdf: Vec<u8> = doc.to_pdf(&fonts);
     std::fs::write("report.pdf", pdf)?;
 
     // Or write straight to disk (SDK-style `ExportToDisk`).
-    doc.export_pdf_to_disk("out.pdf")?;
+    doc.export_pdf_to_disk("out.pdf", &fonts)?;
     Ok(())
 }
 ```
@@ -129,13 +130,17 @@ attaches through, so a caller can hold a backend as a **value**, and an out-of-t
 format) plugs in the same way without this crate knowing about it:
 
 ```rust
-use rpt_render::{render, render_backend, PdfBackend, PdfOptions};
+use rpt_render::{render, render_backend, FontSource, PdfBackend, PdfOptions};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rpt = rpt_reader::Rpt::open("report.rpt")?;
     let pages = render(rpt.report()); // PagedDocument
 
-    let pdf: Vec<u8> = render_backend(&pages, &PdfBackend, &PdfOptions::default());
+    let opts = PdfOptions {
+        fonts: FontSource::from_dir("./fonts"),
+        ..PdfOptions::default()
+    };
+    let pdf: Vec<u8> = render_backend(&pages, &PdfBackend, &opts);
     std::fs::write("report.pdf", pdf)?;
     Ok(())
 }
@@ -320,13 +325,12 @@ The whole decode → data → layout → Page IR → backend chain is portable a
 - The native database drivers (`rpt-db-postgres` / `rpt-db-sqlite`) — a WASM build omits them and supplies its own
   `RowSource` (fetch rows in JS, wrap them; see [above](#library-your-own-rowsource-over-a-live-connection)).
 - `rpt-text`'s system-font scan — cosmic-text can shape on WASM, but scanning OS fonts uses `std::fs`. Nothing scans by
-  default (the bundled faces are the default source on both halves of the stack), so this only bites a caller that asks
-  for `FontSource::System`; inject host fonts explicitly instead (below).
-- Not the output backend: **`rpt-render-pdf`** (krilla) compiles for `wasm32-unknown-unknown` unmodified. A WASM render
-  draws with the bundled faces unless the host injects its own or stops at the Page IR and draws it itself.
+  default (`FontSource::default()` is empty), so supply fonts in memory via `FontSource::from_bytes(...)` (or inject
+  them into `CosmicLayout` via `load_font_bytes`).
+- Not the output backend: **`rpt-render-pdf`** (krilla) compiles for `wasm32-unknown-unknown` unmodified. Pass the same
+  `FontSource::from_bytes(...)` in `PdfOptions::fonts`, or stop at the Page IR and draw it on the host.
 
-`rpt-render` has no features. The font-accurate cosmic-text layout is always compiled, including for WASM — the bundled
-faces are `include_bytes!`d, so shaping needs no filesystem. (The `db-postgres` /
+`rpt-render` has no features. The font-accurate cosmic-text layout is always compiled, including for WASM. (The `db-postgres` /
 `db-sqlite` features belong to the **`rpt-render-cli`** binary, not the library — the facade never links a driver, so
 there is nothing to turn off here.)
 
@@ -346,10 +350,9 @@ stack when pagination must match.
 
 ### Injecting a font-loaded layout
 
-The default layout already never touches the filesystem — `RenderOptions::fonts` defaults to `FontSource::Bundled`, i.e.
-a `FontProvider` with `use_system_fonts: false` and no local dirs, which loads only the bundled metric-compatible
-fallback faces. Build the `CosmicLayout` yourself when you have **host-supplied** fonts to add: register them with
-`load_font_bytes`, then hand the layout to `render_dataset_with` — the bring-your-own-layout entry point:
+`RenderOptions::fonts` defaults to `FontSource::default()` (empty — no bundled fonts, no OS scan; falls back to
+`ApproxLayout`). Pass `FontSource::from_bytes` in `RenderOptions::fonts` and `PdfOptions::fonts`, or build the
+`CosmicLayout` yourself and register fonts with `load_font_bytes`, then hand the layout to `render_dataset_with`:
 
 ```rust
 use rpt_data::{build_dataset, EmptySource};
@@ -362,11 +365,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // In a real WASM app, rows come from a JS-side fetch wrapped in a RowSource.
     let dataset = build_dataset(&EmptySource, &report.data_definition);
 
-    // No filesystem: bundled fallback faces only.
-    let provider = FontProvider { use_system_fonts: false, local_dirs: Vec::new() };
-    let layout = CosmicLayout::new(provider);
+    // No filesystem: start with an empty FontProvider and load bytes fetched in JS.
+    let layout = CosmicLayout::new(FontProvider::default());
 
-    // Register fonts the host handed us (e.g. bytes fetched in JS).
     let font_bytes: Vec<u8> = Vec::new();
     layout.load_font_bytes(font_bytes);
 
@@ -381,21 +382,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 The same `render_dataset_with` is how a native caller reuses one `CosmicLayout` across renders (avoiding a per-render
 font scan); on WASM it is how host-supplied fonts get in.
 
-That covers the *metrics* half. The PDF backend resolves its own faces, and its default is the bundled set too, so
-`PdfOptions::default()` needs nothing here; state it explicitly when the surrounding code should be obvious about it:
+That covers the *metrics* half. The PDF backend resolves its own faces from `PdfOptions::fonts` — pass the same
+`FontSource` (e.g. `FontSource::from_bytes` or `FontSource::from_dir`) to both:
 
 ```rust
 use rpt_render::{render_backend, FontSource, PdfBackend, PdfOptions};
 
 // `pages` is the PagedDocument from the render above.
-let opts = PdfOptions { fonts: FontSource::Bundled, ..PdfOptions::default() };   // the default; spelled out
+let opts = PdfOptions {
+    fonts: FontSource::from_bytes([/* same font_bytes */]),
+    ..PdfOptions::default()
+};
 let pdf: Vec<u8> = render_backend(&pages, &PdfBackend, &opts);
 ```
 
-The two halves are independent: mismatching them (bundled metrics, host faces) lays text out to one face's advances and
-draws it in another's, so set both the same way — `FontSource::System` on both to read the host's library, which is what
-the CLI's `--system-fonts` does. Bundled on both sides is what makes a render reproducible off the machine that produced
-it, the property a committed baseline rests on, and it is why bundled is the default.
+The two halves are independent: mismatching them lays text out to one face's advances and draws it in another's, so set
+both the same way — `FontSource::system()` on both to read the host's library (which is what the CLI's `--system-fonts`
+does), or the same `FontSource::from_dir` / `FontSource::from_file` / `FontSource::from_bytes` on both for a render
+that is reproducible across machines.
 
 ## Error handling
 
@@ -428,12 +432,16 @@ document as a **diagnostic**, so the caller decides what to do about it. Two fam
 
 ```rust
 use rpt_pages::Severity;
-use rpt_render::{RenderOptions, ReportDocument};
+use rpt_render::{FontSource, RenderOptions, ReportDocument};
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let doc = ReportDocument::load("report.rpt")?;   // fallible: decode
+    let fonts = FontSource::from_dir("./fonts");
 
-    let pages = doc.render_with(RenderOptions::default());   // infallible
+    let pages = doc.render_with(RenderOptions {
+        fonts: fonts.clone(),
+        ..RenderOptions::default()
+    });   // infallible
     for diag in &pages.diagnostics {
         // `describe()` renders message, source, and location: e.g.
         //   "type mismatch in comparison: Currency vs Range (Order Total) [page 2, Details, record 41]"
@@ -443,7 +451,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    doc.export_pdf_to_disk("out.pdf")?;              // fallible: I/O, and the error names the path
+    doc.export_pdf_to_disk("out.pdf", &fonts)?;      // fallible: I/O, and the error names the path
     Ok(())
 }
 ```

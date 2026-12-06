@@ -7,21 +7,23 @@ backend's `try_*` entry points report rather than absorb (see
 [Render examples › Error handling](10-examples.md#error-handling)):
 
 ```rust
-use rpt_render::ReportDocument;
+use rpt_render::{FontSource, ReportDocument};
 
 let doc = ReportDocument::load("report.rpt")?;   // decode
-doc.export_pdf_to_disk("out.pdf")?;              // render saved data → PDF
-let pdf: Vec<u8> = doc.to_pdf();                 // …or bytes
+let fonts = FontSource::from_dir("./fonts");
+doc.export_pdf_to_disk("out.pdf", &fonts)?;      // render saved data → PDF
+let pdf: Vec<u8> = doc.to_pdf(&fonts);           // …or bytes
 ```
 
 Under the facade are free functions for finer control. The pipeline default is the report's **saved data** (the offline
 path); with no saved data it runs over zero rows (headers/footers still format):
 
 ```rust
-use rpt_render::{render, render_pdf};
+use rpt_render::{render, render_pdf, FontSource};
 
 let pages = render(report);                 // Report → PagedDocument (saved data)
-let pdf   = render_pdf(report);             // → PDF bytes
+let fonts = FontSource::from_dir("./fonts");
+let pdf   = render_pdf(report, &fonts);     // → PDF bytes
 ```
 
 To render from a **pre-built `Dataset`** (e.g. a live datasource), with an explicit locale and per-subreport scope rows,
@@ -66,19 +68,16 @@ see [Render examples](10-examples.md).
   render, or to supply host fonts on WASM) or the dependency-free `ApproxLayout` via `render_dataset_with`.
 - **Fonts** (a `FontSource`, on both halves of the stack). Which faces exist decides two separate things, so it is set
   in two places: **`RenderOptions::fonts`** picks the library the default `CosmicLayout` takes its *metrics* from (and
-  therefore the wrap points, can-grow heights and page count), and **`PdfOptions::fonts`** picks the library the backend
-  *resolves, shapes and subsets* from. **`Bundled` is the default on both**: the compiled-in Liberation/DejaVu set
-  alone, so the same report and rows yield the same geometry and the same bytes on every machine — the source a
-  committed baseline is blessed against, and what a fontless host (WASM, a minimal container) wants. `System` reads the
-  host's installed library instead, so the output becomes a property of the machine: a host with a real Arial lays out
-  to and embeds Arial, one without falls back to Liberation Sans. That is worth asking for when the report's real faces
-  are installed and fidelity beats reproducibility — the bundled Liberation set is metric-compatible with Arial, Times
-  New Roman and Courier New and **nothing else**, so for any other family the two modes differ. Set both the same way,
-  or text is laid out to one face's advances and drawn in another's; the CLI's `--system-fonts` flips both at once.
+  therefore the wrap points, can-grow heights and page count; when empty, layout falls back to `ApproxLayout`), and
+  **`PdfOptions::fonts`** picks the library the backend *resolves, shapes and subsets* from. **`FontSource::default()`
+  is empty on both** (no bundled fonts and no implicit OS font scan). Callers supply fonts at runtime via
+  `FontSource::from_dir`, `FontSource::from_file`, or `FontSource::from_bytes`, or opt into the host's installed faces
+  via `FontSource::system()`. Set both halves the same way, or text is laid out to one face's advances and drawn in
+  another's; the CLI's `--font-dir`, `--font`, and `--system-fonts` flags configure both at once.
   `PdfOptions::fonts` reaches the writer through `PdfBackend` (`render_backend(&doc, &PdfBackend, &opts)`) or the
-  `try_render_document` / `try_render_pages_with_options` free functions; the entry points that take no options
-  (`render_pdf`, `to_pdf`) use the default. Prefer the whole-document ones: only they carry the document's assets and
-  section dictionary, which the images and the structure tree need.
+  `try_render_document` / `try_render_pages_with_options` free functions; `render_pdf`, `to_pdf`, and
+  `export_pdf_to_disk` take `&FontSource` explicitly. Prefer the whole-document entry points: only they carry the
+  document's assets and section dictionary, which the images and the structure tree need.
 - **`as_of`** (`DateTimeSpecials`): the render's "current" instant, resolving the date/time formula specials
   `CurrentDate` (and its alias `Today`), `CurrentDateTime`, and `CurrentTime` — and, through the same context, the
   date/time **special fields** `PrintDate` / `PrintTime` / `DataDate` / `DataTime`, so a placed `PrintDate` and a

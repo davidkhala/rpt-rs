@@ -112,10 +112,11 @@ fn render_fixture(path: &Path) -> (PagedDocument, Vec<u8>) {
             ..Default::default()
         },
     );
+    let fixture_fonts = FontSource::from_dir(rpt_test_support::fixture_fonts_dir());
     let doc = render_dataset_with(
         report,
         &dataset,
-        Box::new(CosmicLayout::new(FontProvider::bundled())),
+        Box::new(CosmicLayout::new(FontProvider::from_source(&fixture_fonts))),
         Locale::default(),
         None,
         Some(as_of),
@@ -124,7 +125,7 @@ fn render_fixture(path: &Path) -> (PagedDocument, Vec<u8>) {
         &doc,
         &PdfBackend,
         &PdfOptions {
-            fonts: FontSource::Bundled,
+            fonts: fixture_fonts,
             ..Default::default()
         },
     );
@@ -507,7 +508,7 @@ fn a_jpeg_asset_is_passed_through_as_dctdecode() {
         &doc,
         &PdfBackend,
         &PdfOptions {
-            fonts: FontSource::Bundled,
+            fonts: FontSource::from_dir(rpt_test_support::fixture_fonts_dir()),
             ..Default::default()
         },
     );

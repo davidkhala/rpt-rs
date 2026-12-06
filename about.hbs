@@ -1,0 +1,32 @@
+# Third-party notices
+
+The binaries distributed by this project are statically linked, so the crates listed here are
+compiled into them and distributed with them. Their licences are reproduced below to satisfy the
+notice conditions those licences attach to redistribution.
+
+This project's own licence is `LICENSE` (MPL-2.0); the workspace's own crates appear below as well,
+since they are part of the same linked image.
+
+Generated from `Cargo.lock`, `about.toml`, and `about.hbs` with `cargo about generate --workspace --fail --locked --offline about.hbs -o THIRD-PARTY-NOTICES.md`.
+
+## Summary
+
+{{#each overview}}
+- `{{{id}}}` ({{{name}}}) — {{count}}
+{{/each}}
+
+## Licences
+
+{{#each licenses}}
+### {{{name}}} (`{{{id}}}`)
+
+Used by:
+{{#each used_by}}
+- **{{{crate.name}}} {{{crate.version}}}**
+{{/each}}
+
+~~~~
+{{{text}}}
+~~~~
+
+{{/each}}

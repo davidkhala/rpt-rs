@@ -31,7 +31,7 @@ and requires no SAP software to run.
 A report carrying its own saved data renders to a print-ready PDF in one command, with no database anywhere:
 
 ```sh
-rpt-render tests/fixtures/reports/worrall/SportsTeams.rpt -o out.pdf
+rpt-render tests/fixtures/reports/worrall/SportsTeams.rpt --font-dir tests/fixtures/fonts -o out.pdf
 ```
 
 Below is the first page of the repository's own [Meridian](tests/meridian/) product catalog — a report stored *without*
@@ -67,16 +67,17 @@ rpt json-dump report.rpt out.json   # the whole decoded definition as JSON (or `
 rpt sql report.rpt                  # every SQL it can run — generated and stored — with provenance
 rpt formulas report.rpt             # check every formula; exit 1 if any is broken
 
-rpt-render report.rpt -o out.pdf                    # render the saved data
-rpt-render report.rpt -p Region=West > out.pdf      # pass a parameter, write to stdout
-rpt-render report.rpt --pdfa 2b -o archive.pdf      # archival PDF/A — the claim is checked
+rpt-render report.rpt --font-dir ./fonts -o out.pdf      # render the saved data using local fonts
+rpt-render report.rpt --font-dir ./fonts -p Region=West > out.pdf
+rpt-render report.rpt --font-dir ./fonts --pdfa 2b -o archive.pdf  # archival PDF/A — the claim is checked
+rpt-render report.rpt --system-fonts -o out.pdf         # or opt into the host's installed fonts
 ```
 
 To read rows from a live database instead, pass `--db`; the URL comes from the environment rather than a flag, and
 `--list-sources` tells you which variable to set:
 
 ```sh
-RPT_DB_URL='postgres://user:pass@host:5432/db' rpt-render report.rpt --db -o out.pdf
+RPT_DB_URL='postgres://user:pass@host:5432/db' rpt-render report.rpt --db --font-dir ./fonts -o out.pdf
 ```
 
 ## Library
@@ -88,7 +89,8 @@ let rpt = rpt_reader::Rpt::open("report.rpt")?;
 println!("{}", rpt.report().summary_info.title);
 
 let doc = rpt_render::ReportDocument::load("report.rpt")?;
-doc.export_pdf_to_disk("out.pdf")?;    // …or `doc.to_pdf()` for bytes; the render itself never fails
+let fonts = rpt_render::FontSource::from_dir("./fonts");
+doc.export_pdf_to_disk("out.pdf", &fonts)?; // …or `doc.to_pdf(&fonts)` for bytes; the render itself never fails
 ```
 
 More recipes — a live database, your own rows, WASM — are in the [render examples](docs/rendering/10-examples.md).
@@ -136,15 +138,14 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for how to build, test, and structure cha
 
 ## License
 
-MPL-2.0, with two exceptions inside the workspace:
+MPL-2.0, with one exception inside the workspace:
 
 - [`metafile`](crates/metafile) is **MIT OR Apache-2.0**, so it is reusable outside this project.
-- The fonts bundled in `rpt-text` keep their own licences — the Liberation family under the SIL Open Font License 1.1,
-  DejaVu under the Bitstream Vera licence. Both texts ship in [`crates/rpt-text/fonts/`](crates/rpt-text/fonts/).
 
-The binaries are statically linked, so a release archive carries its whole dependency tree and both font families with
-it. [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md) reproduces their licences and ships in every archive and in the
-Docker image.
+The binaries are statically linked, so a release archive carries its whole dependency tree with it.
+`THIRD-PARTY-NOTICES.md` is generated from `Cargo.lock`, [`about.toml`](about.toml), and
+[`about.hbs`](about.hbs) at release and Docker build time via `cargo-about`, and ships in every
+release archive and in the Docker image.
 
 SAP and SAP Crystal Reports, as well as their respective logos, are trademarks or registered trademarks of SAP SE (or an
 SAP affiliate company) in Germany and other countries. All other product and service names mentioned are the trademarks

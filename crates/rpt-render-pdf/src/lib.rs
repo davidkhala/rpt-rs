@@ -6,13 +6,13 @@
 //! The single writer drives [krilla] — typst's standalone PDF library — so text is drawn with **real
 //! TrueType/CFF font subset embedding** (`/Widths` + `/FontDescriptor`, Type0/CID for Unicode with a
 //! `/ToUnicode` map) and content streams are `/FlateDecode`-compressed. Fonts are located by family
-//! name via [`fontdb`], with the bundled fallback face covering what they lack.
+//! name via [`fontdb`], with loaded faces covering fallback glyphs.
 //!
-//! Which faces exist is the caller's choice, via [`PdfOptions::fonts`]: the crate's own bundled faces
-//! by default, so the bytes do not depend on this machine's installed set — the only source a committed
-//! PDF baseline can be blessed against — or [`FontSource::System`] to resolve and subset the host's
-//! library instead (an installed Arial embeds Arial). It reaches the writer through [`PdfBackend`] or
-//! [`try_render_pages_with_options`]; the entry points that take no options use the default.
+//! Which faces exist is the caller's choice, via [`PdfOptions::fonts`]: [`FontSource::default()`]
+//! loads no fonts and performs no OS scan; callers supply font files, directories, or bytes via
+//! [`FontSource`], or opt into [`FontSource::system()`] to resolve and subset the host's installed
+//! faces instead (an installed Arial embeds Arial). It reaches the writer through [`PdfBackend`] or
+//! [`try_render_pages_with_options`].
 //!
 //! Draw-op coordinates are printable-relative (0-based); [`Page::origin`](rpt_pages::Page::origin) —
 //! the report margin — is added to place content on the physical page. krilla's surface is y-down with
@@ -94,37 +94,46 @@ pub enum PdfError {
 ///
 /// Infallible: a serialization failure yields a one-page PDF naming it (see [`try_render_pages`] to
 /// handle the failure instead).
-pub fn render_pages(pages: &[Page]) -> Vec<u8> {
-    render_pages_with_assets(pages, &BTreeMap::new())
+pub fn render_pages(pages: &[Page], fonts: &FontSource) -> Vec<u8> {
+    render_pages_with_assets(pages, &BTreeMap::new(), fonts)
 }
 
 /// Like [`render_pages`], but reports a serialization failure rather than rendering it onto a page.
 ///
 /// # Errors
 ///
-/// [`PdfError`] if krilla declines a resource the pages reference — see
-/// [`try_render_pages_with_assets`].
-pub fn try_render_pages(pages: &[Page]) -> Result<Vec<u8>, PdfError> {
-    try_render_pages_with_assets(pages, &BTreeMap::new())
+/// [`PdfError`] if no fonts are loaded for text ops or krilla declines a resource the pages
+/// reference — see [`try_render_pages_with_assets`].
+pub fn try_render_pages(pages: &[Page], fonts: &FontSource) -> Result<Vec<u8>, PdfError> {
+    try_render_pages_with_assets(pages, &BTreeMap::new(), fonts)
 }
 
 /// Like [`render_pages`], but embeds each image op whose `image_id` resolves in `assets`. The
 /// [`PdfBackend`] whole-document entry point calls this with the document's assets.
-///
-/// # Panics
-///
-/// Never in practice. A serialization failure produces the one-page failure PDF instead, and that page
-/// is a few text runs in the crate's own bundled face with no images — the two things krilla can
-/// decline (a host font, a report asset) are both absent from it, so its own serialization has nothing
-/// left to fail on. If it somehow does, the panic names the original failure rather than hiding it.
-pub fn render_pages_with_assets(pages: &[Page], assets: &BTreeMap<String, ImageAsset>) -> Vec<u8> {
-    or_failure_page(try_render_pages_with_assets(pages, assets))
+pub fn render_pages_with_assets(
+    pages: &[Page],
+    assets: &BTreeMap<String, ImageAsset>,
+    fonts: &FontSource,
+) -> Vec<u8> {
+    or_failure_page(try_render_pages_with_assets(pages, assets, fonts), fonts)
+}
+
+/// Like [`render_pages_with_assets`], but with explicit [`PdfOptions`].
+pub fn render_pages_with_options(
+    pages: &[Page],
+    assets: &BTreeMap<String, ImageAsset>,
+    opts: &PdfOptions,
+) -> Vec<u8> {
+    or_failure_page(
+        try_render_pages_with_options(pages, assets, opts),
+        &opts.fonts,
+    )
 }
 
 /// The infallible entry points' shared tail: the rendered bytes, or the one-page PDF naming the
 /// failure.
-fn or_failure_page(result: Result<Vec<u8>, PdfError>) -> Vec<u8> {
-    result.unwrap_or_else(|err| writer_krilla::render_failure_page(&err))
+fn or_failure_page(result: Result<Vec<u8>, PdfError>, fonts: &FontSource) -> Vec<u8> {
+    result.unwrap_or_else(|err| writer_krilla::render_failure_page(&err, fonts))
 }
 
 /// Like [`render_pages_with_assets`], but reports a serialization failure rather than rendering it
@@ -132,22 +141,28 @@ fn or_failure_page(result: Result<Vec<u8>, PdfError>) -> Vec<u8> {
 ///
 /// # Errors
 ///
-/// [`PdfError`] if krilla declines a resource this document references: a host font it cannot embed
-/// ([`PdfError::Font`]) or an asset whose pixels do not decode ([`PdfError::Image`]). Neither is a
-/// property of the Page IR — both come from the host's fonts and the report's stored image bytes — so
-/// neither can be ruled out by construction. Page geometry cannot fail: a degenerate page size is
-/// clamped rather than abandoning the document.
+/// [`PdfError`] if text is rendered with no loaded fonts ([`PdfError::Font`]), if krilla declines a
+/// resource this document references (such as a font it cannot embed or an asset whose pixels do
+/// not decode, [`PdfError::Image`]). Page geometry cannot fail: a degenerate page size is clamped
+/// rather than abandoning the document.
 pub fn try_render_pages_with_assets(
     pages: &[Page],
     assets: &BTreeMap<String, ImageAsset>,
+    fonts: &FontSource,
 ) -> Result<Vec<u8>, PdfError> {
-    try_render_pages_with_options(pages, assets, &PdfOptions::default())
+    try_render_pages_with_options(
+        pages,
+        assets,
+        &PdfOptions {
+            fonts: fonts.clone(),
+            ..PdfOptions::default()
+        },
+    )
 }
 
 /// Like [`try_render_pages_with_assets`], but with explicit [`PdfOptions`] — the free-function form of
 /// the [`PdfBackend`] seam, for a caller that has pages rather than a whole document and wants to
-/// choose the [`FontSource`] (a hermetic baseline render, a fontless host) or a [`Conformance`]
-/// level.
+/// choose the [`FontSource`] or a [`Conformance`] level.
 ///
 /// # Errors
 ///
@@ -179,8 +194,8 @@ pub fn try_render_document(doc: &PagedDocument, opts: &PdfOptions) -> Result<Vec
 }
 
 /// Render one page to a single-page PDF.
-pub fn render_page(page: &Page) -> Vec<u8> {
-    render_pages(std::slice::from_ref(page))
+pub fn render_page(page: &Page, fonts: &FontSource) -> Vec<u8> {
+    render_pages(std::slice::from_ref(page), fonts)
 }
 
 /// The archival or accessibility standard a render is exported against.
@@ -397,10 +412,10 @@ impl Producer {
 
 /// Knobs for [`PdfBackend`] — the [`PageBackend`](rpt_pages::PageBackend) options seam.
 ///
-/// [`Default`] is the bundled face library and no conformance claim, so an ordinary render's bytes
-/// are a property of the document rather than of this machine; set [`fonts`](PdfOptions::fonts) to
-/// [`FontSource::System`] to resolve and subset the report's real faces from the host instead, and
-/// [`conformance`](PdfOptions::conformance) to export an archival PDF.
+/// [`Default`] loads no fonts (`FontSource::default()`) and makes no conformance claim; supply
+/// fonts via [`fonts`](PdfOptions::fonts) (`FontSource::from_dir`, `FontSource::from_file`, or
+/// [`FontSource::system()`]) when rendering text, and [`conformance`](PdfOptions::conformance) to
+/// export an archival or accessible PDF.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct PdfOptions {
     /// Which face library text is resolved, shaped and subset from.
@@ -433,6 +448,6 @@ impl rpt_pages::PageBackend for PdfBackend {
     type Options = PdfOptions;
 
     fn render(&self, doc: &PagedDocument, opts: &PdfOptions) -> Vec<u8> {
-        or_failure_page(try_render_document(doc, opts))
+        or_failure_page(try_render_document(doc, opts), &opts.fonts)
     }
 }

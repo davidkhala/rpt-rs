@@ -111,8 +111,9 @@ harness needs no database and runs on every checkout. One baseline per fixture: 
 layout behaviour directly. Re-bless with `RPT_BLESS=1 cargo test -p rpt-render --test typography_baselines`.
 
 These freeze *our* behaviour, not engine parity: a baseline changing when a known divergence gets implemented is the
-expected signal. They render through `FontProvider::bundled()` — the compiled-in Liberation/DejaVu set, never the host
-font registry — so they mean the same thing on every machine, and a bare CI runner cannot read as a layout regression.
+expected signal. They render through `FontProvider::from_font_dirs([fixture_fonts_dir()])` — the
+Liberation/DejaVu fixture fonts fetched into `tests/fixtures/fonts/` by `bash scripts/fetch-test-fonts.sh`,
+never the host font registry — so they mean the same thing on every machine, and a bare CI runner cannot read as a layout regression.
 
 ## PDF content-stream baselines (no database)
 
@@ -136,10 +137,11 @@ embedded subsets of one family, rotated + colored + aligned runs, two pages), pl
 `benbrahim777/Top5USA_piechart` (a chart interior — ~200 polygon paths with fill-and-stroke),
 `benbrahim777/USA Orders, Percentages` (four pages of grouped data) and
 `synthetic/currency_symbol_per_page` (the post-pagination `OneCurrencySymbolPerPage` pass, over three pages). Every
-fixture renders from its **own saved data**, so this harness needs no database and runs on every checkout, and both
-halves of the font stack are pinned to the bundled faces (`CosmicLayout` over `FontProvider::bundled()` for metrics,
-`PdfOptions { fonts: FontSource::Bundled }` for embedding). Re-bless with
-`RPT_BLESS=1 cargo test -p rpt-render --test pdf_baselines`.
+fixture renders from its **own saved data**, so this harness needs no database, and both halves of
+the font stack are pinned to `tests/fixtures/fonts/` (`bash scripts/fetch-test-fonts.sh` downloads the
+upstream Liberation 2.1.5 + DejaVu 2.37 archives on demand; `CosmicLayout` over
+`FontProvider::from_source(&fixture_fonts)` for metrics, `PdfOptions { fonts: fixture_fonts }` for
+embedding). Re-bless with `RPT_BLESS=1 cargo test -p rpt-render --test pdf_baselines`.
 
 ## PDF artifact checks (no database)
 

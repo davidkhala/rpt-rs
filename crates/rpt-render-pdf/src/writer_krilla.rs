@@ -46,8 +46,8 @@ const MIN_PAGE_PT: f32 = 1.0;
 const LETTER_PT: (f32, f32) = (612.0, 792.0);
 
 /// Render `pages` to PDF bytes via krilla, embedding each [`DrawOp::Image`] whose `image_id` resolves
-/// in `assets`. Faces come from `opts.fonts` — the host's library by default, the bundled set for a
-/// render that must be reproducible off this machine.
+/// in `assets`. Faces come from `opts.fonts` — explicit font files, directories, bytes, or
+/// `FontSource::system()`.
 ///
 /// `sections` is the document's band dictionary, which a structure tree classifies page furniture
 /// from; it is empty for the pages-only entry points, which see no document.
@@ -57,27 +57,145 @@ pub fn render(
     sections: &BTreeMap<String, SectionInfo>,
     opts: &PdfOptions,
 ) -> Result<Vec<u8>, PdfError> {
-    render_with_fonts(pages, assets, sections, FontCache::new(opts.fonts), opts)
+    render_with_fonts(pages, assets, sections, FontCache::new(&opts.fonts), opts)
 }
 
 /// A one-page PDF whose only content is `err`, so an infallible caller returns a document that states
-/// the failure instead of one that looks ordinary. Drawn with the bundled fallback face alone, so it
-/// does not depend on the host font that may have caused the failure, and with no conformance claim,
-/// so a document that failed an archival level still yields a page saying so.
-pub fn render_failure_page(err: &PdfError) -> Vec<u8> {
-    let page = failure_page(&err.to_string());
-    render_with_fonts(
-        std::slice::from_ref(&page),
-        &BTreeMap::new(),
-        &BTreeMap::new(),
-        FontCache::new(FontSource::Bundled),
-        &PdfOptions::default(),
-    )
-    .unwrap_or_else(|page_err| {
-        // The failure page has neither a host font nor an asset — the only two things krilla declines
-        // — so this is unreachable; if it happens, report both failures rather than one.
-        panic!("the PDF failure page did not serialize ({page_err}) after: {err}")
-    })
+/// the failure instead of one that looks ordinary. Attempts to draw with `fonts` when non-empty; if
+/// no fonts are available or embedding fails, falls back to a self-contained PDF-1.4 document using
+/// the built-in `/Helvetica` Type1 standard font so it never depends on host or external fonts.
+pub fn render_failure_page(err: &PdfError, fonts: &FontSource) -> Vec<u8> {
+    let message = err.to_string();
+    if !fonts.is_empty() {
+        let cache = FontCache::new(fonts);
+        if !cache.db.is_empty() {
+            let page = failure_page(&message);
+            if let Ok(bytes) = render_with_fonts(
+                std::slice::from_ref(&page),
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                cache,
+                &PdfOptions::default(),
+            ) {
+                return bytes;
+            }
+        }
+    }
+    minimal_failure_pdf(&message)
+}
+
+/// Emit a self-contained one-page PDF-1.4 document using Standard 14 `/Helvetica` (no embedded
+/// font file required) with a `/ToUnicode` map for printable ASCII so text extraction and tests
+/// decode it cleanly.
+fn minimal_failure_pdf(message: &str) -> Vec<u8> {
+    use std::fmt::Write as _;
+
+    const WRAP: usize = 90;
+    const MAX_LINES: usize = 4;
+
+    let mut lines = vec!["This PDF could not be rendered.".to_string()];
+    let chars: Vec<char> = message.chars().collect();
+    for chunk in chars.chunks(WRAP).take(MAX_LINES) {
+        lines.push(chunk.iter().collect());
+    }
+
+    let mut content = String::new();
+    for (i, line) in lines.iter().enumerate() {
+        let y = 720 - i as i32 * 18;
+        content.push_str("BT\n/f0 11 Tf\n1 0 0 1 72 ");
+        let _ = writeln!(content, "{y} Tm");
+        content.push('(');
+        for ch in line.chars() {
+            let ascii = if (' '..='~').contains(&ch) { ch } else { '?' };
+            match ascii {
+                '(' | ')' | '\\' => {
+                    content.push('\\');
+                    content.push(ascii);
+                }
+                _ => content.push(ascii),
+            }
+        }
+        content.push_str(") Tj\nET\n");
+    }
+
+    let to_unicode = "/CIDInit /ProcSet findresource begin\n\
+        12 dict begin\n\
+        begincmap\n\
+        /CMapName /FailureCMap def\n\
+        1 begincodespacerange\n\
+        <00> <FF>\n\
+        endcodespacerange\n\
+        1 beginbfrange\n\
+        <20> <7E> <0020>\n\
+        endbfrange\n\
+        endcmap\n\
+        CMapName currentdict /CMap defineresource pop\n\
+        end\n\
+        end\n";
+
+    let mut pdf = String::from("%PDF-1.4\n");
+    let mut offsets: Vec<usize> = Vec::with_capacity(6);
+
+    let push_obj = |pdf: &mut String, offsets: &mut Vec<usize>, num: usize, body: &str| {
+        offsets.push(pdf.len());
+        let _ = write!(pdf, "{num} 0 obj\n{body}\nendobj\n");
+    };
+
+    push_obj(
+        &mut pdf,
+        &mut offsets,
+        1,
+        "<< /Type /Catalog /Pages 2 0 R >>",
+    );
+    push_obj(
+        &mut pdf,
+        &mut offsets,
+        2,
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    );
+    push_obj(
+        &mut pdf,
+        &mut offsets,
+        3,
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /f0 4 0 R >> >> /Contents 5 0 R >>",
+    );
+    push_obj(
+        &mut pdf,
+        &mut offsets,
+        4,
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding /ToUnicode 6 0 R >>",
+    );
+    push_obj(
+        &mut pdf,
+        &mut offsets,
+        5,
+        &format!(
+            "<< /Length {} >>\nstream\n{content}endstream",
+            content.len()
+        ),
+    );
+    push_obj(
+        &mut pdf,
+        &mut offsets,
+        6,
+        &format!(
+            "<< /Length {} >>\nstream\n{to_unicode}endstream",
+            to_unicode.len()
+        ),
+    );
+
+    let xref_offset = pdf.len();
+    let _ = writeln!(pdf, "xref\n0 {}", offsets.len() + 1);
+    pdf.push_str("0000000000 65535 f \n");
+    for off in &offsets {
+        let _ = writeln!(pdf, "{off:010} 00000 n ");
+    }
+    let _ = write!(
+        pdf,
+        "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+        offsets.len() + 1
+    );
+    pdf.into_bytes()
 }
 
 /// The failure page's content: a heading plus the message, broken into fixed-width lines because
@@ -351,8 +469,7 @@ fn krilla_date(t: Timestamp) -> DateTime {
         .utc_offset_minute(0)
 }
 
-/// The shared render body, taking the resolved font source: the caller's choice for a report, the
-/// bundled face alone for the failure page.
+/// The shared render body, taking the resolved font cache.
 fn render_with_fonts(
     pages: &[Page],
     assets: &BTreeMap<String, ImageAsset>,
@@ -368,6 +485,17 @@ fn render_with_fonts(
     // unsmoothed. An ordinary render keeps the smoothing, which is what an upscaled logo needs.
     let interpolate = opts.conformance == Conformance::None;
     check_semantics(opts, sections)?;
+    let has_text = pages.iter().any(|p| {
+        p.ops
+            .iter()
+            .any(|op| matches!(op, DrawOp::Text(t) if !t.text.is_empty()))
+    });
+    if has_text && fonts.db.is_empty() {
+        return Err(PdfError::Font(
+            "no fonts loaded: supply font files/directories via FontSource (or --font / --font-dir / --system-fonts)"
+                .to_string(),
+        ));
+    }
     let tagged = opts.tagged || opts.conformance.requires_tagging();
     let roles = tagging::artifact_roles(sections, &opts.semantics);
     let mut document = Document::new_with(serialize_settings(opts));
@@ -967,8 +1095,8 @@ fn draw_text(surface: &mut Surface, fonts: &mut FontCache, t: &TextRun) {
         return;
     }
     // Split the run into maximal single-face segments: the primary family where it has the glyph,
-    // else the bundled symbol fallback for the chars it lacks (⚠ etc.) — so a missing glyph renders
-    // from the fallback face instead of a `.notdef` box. Segments carry byte ranges into `t.text`.
+    // else a loaded fallback face for the chars it lacks — so a missing glyph renders from a
+    // fallback face instead of a `.notdef` box. Segments carry byte ranges into `t.text`.
     let segments = fonts.db.segment_by_coverage(&t.font, &t.text);
     if segments.is_empty() {
         return; // no usable face on this host — skip rather than emit nothing-glyphs
@@ -1168,9 +1296,8 @@ struct FontCache {
 }
 
 impl FontCache {
-    /// A cache over the face library `source` names. [`FontSource::Bundled`] resolves the same way on
-    /// every host — used for the failure page, whose whole job is to render when a host font did not.
-    fn new(source: FontSource) -> FontCache {
+    /// A cache over the face library `source` describes.
+    fn new(source: &FontSource) -> FontCache {
         FontCache {
             db: source.load(),
             faces: HashMap::new(),

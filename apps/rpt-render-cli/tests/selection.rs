@@ -26,9 +26,15 @@ fn scratch(name: &str) -> PathBuf {
     path
 }
 
+fn fixture_fonts_dir() -> PathBuf {
+    rpt_test_support::fixture_fonts_dir()
+}
+
 fn run(report: &Path, args: &[&str], out: &Path) -> Output {
     Command::new(RPT_RENDER)
         .arg(report)
+        .arg("--font-dir")
+        .arg(fixture_fonts_dir())
         .args(args)
         .arg("-o")
         .arg(out)
@@ -98,4 +104,74 @@ fn an_invalid_selection_is_refused_and_writes_nothing() {
         "the flag is named: {stderr}"
     );
     assert!(!out.exists(), "no PDF is written for a refused request");
+}
+
+#[test]
+fn rendering_without_font_flags_is_refused_and_writes_nothing() {
+    let Some(report) = report() else {
+        eprintln!("skipping: fixture not present");
+        return;
+    };
+    let out = scratch("nofonts");
+    let result = Command::new(RPT_RENDER)
+        .arg(&report)
+        .arg("-o")
+        .arg(&out)
+        .output()
+        .expect("rpt-render runs");
+    assert!(!result.status.success(), "missing fonts must exit non-zero");
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        stderr.contains("--font-dir")
+            && stderr.contains("--font")
+            && stderr.contains("--system-fonts"),
+        "must explain how to supply fonts: {stderr}"
+    );
+    assert!(!out.exists(), "no PDF is written when fonts are missing");
+}
+
+#[test]
+fn single_font_file_renders_without_system_fonts() {
+    let Some(report) = report() else {
+        eprintln!("skipping: fixture not present");
+        return;
+    };
+    let out = scratch("single-font");
+    let font_file = fixture_fonts_dir().join("LiberationSans-Regular.ttf");
+    let result = Command::new(RPT_RENDER)
+        .arg(&report)
+        .arg("--font")
+        .arg(&font_file)
+        .arg("-o")
+        .arg(&out)
+        .output()
+        .expect("rpt-render runs");
+    assert!(
+        result.status.success(),
+        "--font must render cleanly: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let bytes = std::fs::read(&out).expect("CLI wrote PDF");
+    assert!(bytes.starts_with(b"%PDF-"));
+    let _ = std::fs::remove_file(&out);
+}
+
+#[test]
+fn nonexistent_font_dir_is_refused_and_writes_nothing() {
+    let Some(report) = report() else {
+        eprintln!("skipping: fixture not present");
+        return;
+    };
+    let out = scratch("bad-font-dir");
+    let bad_dir = std::env::temp_dir().join("rpt-render-no-such-font-dir-99999");
+    let result = Command::new(RPT_RENDER)
+        .arg(&report)
+        .arg("--font-dir")
+        .arg(&bad_dir)
+        .arg("-o")
+        .arg(&out)
+        .output()
+        .expect("rpt-render runs");
+    assert!(!result.status.success(), "invalid --font-dir must fail");
+    assert!(!out.exists(), "no PDF is written for invalid --font-dir");
 }

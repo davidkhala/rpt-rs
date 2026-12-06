@@ -35,6 +35,22 @@ pub fn fixture(rel: impl AsRef<Path>) -> PathBuf {
     workspace_root().join(rel)
 }
 
+/// The fixture font directory (`tests/fixtures/fonts/`), carrying the Liberation + DejaVu
+/// faces used by hermetic layout and PDF baseline tests.
+///
+/// # Panics
+///
+/// If the fixture fonts have not been downloaded yet (`bash scripts/fetch-test-fonts.sh`).
+pub fn fixture_fonts_dir() -> PathBuf {
+    let dir = fixture("tests/fixtures/fonts");
+    assert!(
+        dir.join("LiberationSans-Regular.ttf").is_file() && dir.join("DejaVuSans.ttf").is_file(),
+        "test fixture fonts are missing from {} — run `bash scripts/fetch-test-fonts.sh` first",
+        dir.display()
+    );
+    dir
+}
+
 /// Every `.rpt` a corpus-wide sweep should see, sorted and deduplicated.
 ///
 /// A sweep that walks *some* of the report trees can only support a claim scoped to those trees, and

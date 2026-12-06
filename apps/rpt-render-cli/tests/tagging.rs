@@ -30,9 +30,15 @@ fn scratch(name: &str) -> PathBuf {
     path
 }
 
+fn fixture_fonts_dir() -> PathBuf {
+    rpt_test_support::fixture_fonts_dir()
+}
+
 fn run(report: &Path, args: &[&str], out: &Path) -> Output {
     Command::new(RPT_RENDER)
         .arg(report)
+        .arg("--font-dir")
+        .arg(fixture_fonts_dir())
         .args(args)
         .arg("-o")
         .arg(out)
@@ -94,8 +100,10 @@ fn the_cli_path_and_the_library_path_agree() {
     let from_cli = std::fs::read(&out).expect("the CLI wrote its output");
 
     let doc = rpt_render::ReportDocument::load(&report).expect("load");
+    let fonts = rpt_render::FontSource::from_dir(fixture_fonts_dir());
     let pages = doc.render_with(rpt_render::RenderOptions {
         locale: rpt_render::Locale::from_tag("en-US"),
+        fonts: fonts.clone(),
         ..Default::default()
     });
     let semantics = rpt_render::Semantics {
@@ -105,6 +113,7 @@ fn the_cli_path_and_the_library_path_agree() {
     let from_library = rpt_render::try_render_document(
         &pages,
         &rpt_render::PdfOptions {
+            fonts,
             conformance: rpt_render::Conformance::PdfUa1,
             semantics,
             ..Default::default()

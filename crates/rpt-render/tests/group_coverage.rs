@@ -82,7 +82,9 @@ fn every_region_group_reaches_the_page() {
     let doc = render_dataset_with(
         report,
         &dataset,
-        Box::new(CosmicLayout::new(FontProvider::bundled())),
+        Box::new(CosmicLayout::new(FontProvider::from_font_dirs([
+            rpt_test_support::fixture_fonts_dir(),
+        ]))),
         Locale::default(),
         None,
         Some(as_of),

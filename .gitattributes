@@ -21,7 +21,3 @@ crates/*/tests/golden/** linguist-generated=true
 # The design mock-up is a hand-written reference page, not a Rust source file, and it is not something
 # the language stats should count either.
 tests/meridian/template/design-mockup/** linguist-documentation=true
-
-# Generated from the lock file by scripts/gen-third-party-notices.sh — reproduced upstream licence
-# texts, not prose anyone writes here.
-THIRD-PARTY-NOTICES.md linguist-generated=true

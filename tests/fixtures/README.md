@@ -39,10 +39,12 @@ moving when one of those lands is the expected signal, so re-bless it then:
 RPT_BLESS=1 cargo test -p rpt-render --test typography_baselines
 ```
 
-Text geometry comes from whichever faces the render resolved, so the harness renders through
-`FontProvider::bundled()` — the compiled-in Liberation/DejaVu set, never the host's installed library
-(also the pipeline default). The baselines therefore mean the same thing on every machine, and a bare
-runner with no fonts cannot read as a layout regression.
+Text geometry comes from whichever faces the render resolved, so the harness loads the
+Liberation/DejaVu fixture fonts from `tests/fixtures/fonts/` via `FontSource::from_dir` /
+`FontProvider::from_font_dirs`, never the host's installed library. Run `bash scripts/fetch-test-fonts.sh`
+(or `make fetch-fonts`) once to download those `.ttf` files before running font/PDF tests locally; CI
+fetches them automatically. The baselines therefore mean the same thing on every machine, and a bare
+runner with no system fonts cannot read as a layout regression.
 
 ## The JSON decode baseline
 

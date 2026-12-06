@@ -168,7 +168,9 @@ fn typography_render_matches_baselines() {
         let doc = rpt_render::render_dataset_with(
             report,
             &dataset,
-            Box::new(CosmicLayout::new(FontProvider::bundled())),
+            Box::new(CosmicLayout::new(FontProvider::from_font_dirs([
+                rpt_test_support::fixture_fonts_dir(),
+            ]))),
             Locale::default(),
             None,
             Some(DateTimeSpecials::from_unix_seconds(AS_OF_UNIX)),

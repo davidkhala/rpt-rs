@@ -16,7 +16,6 @@ docs/
 Dockerfile
 LICENSE
 
-# ...except the two the image redistributes: it ships statically linked binaries, so it carries
-# every dependency and both bundled font families with it, and owes their notices.
+# ...except the project's own licence, which the image redistributes alongside the generated
+# third-party notices.
 !LICENSE
-!THIRD-PARTY-NOTICES.md

@@ -10,7 +10,7 @@
 //! bundled faces, so pagination is the same on every machine.
 
 use rpt_pages::DrawOp;
-use rpt_render::{Locale, RenderOptions};
+use rpt_render::{FontSource, Locale, RenderOptions};
 use rpt_test_support::fixture;
 
 /// Every text run on `page`, in emission (print) order.
@@ -35,6 +35,7 @@ fn the_flagged_field_prints_one_symbol_per_page() {
         rpt.report(),
         RenderOptions {
             locale: Locale::from_tag("en-US"),
+            fonts: FontSource::from_dir(rpt_test_support::fixture_fonts_dir()),
             ..Default::default()
         },
     );

@@ -94,19 +94,30 @@ fn one_op_page(op: DrawOp) -> Page {
     p
 }
 
+fn fixture_fonts() -> FontSource {
+    FontSource::from_dir(rpt_test_support::fixture_fonts_dir())
+}
+
+fn fixture_opts() -> PdfOptions {
+    PdfOptions {
+        fonts: fixture_fonts(),
+        ..PdfOptions::default()
+    }
+}
+
 /// The normalized operator listing of a one-op page — the assertion surface for the op-level tests.
 ///
 /// Normalized rather than the raw inflated stream: PDF makes the whitespace around operators
 /// optional, so how the writer breaks its lines is not something an op-level assertion should be
 /// pinned to. The listing re-emits one operator per line with its operands.
 fn content_of(op: DrawOp) -> String {
-    operator_listing(&render_pages(&[one_op_page(op)]))
+    operator_listing(&render_pages(&[one_op_page(op)], &fixture_fonts()))
 }
 
 #[test]
 fn render_pages_emits_pdf() {
     // The entry point must produce valid PDF bytes for a page with text + rect + line.
-    let bytes = render_page(&sample());
+    let bytes = render_page(&sample(), &fixture_fonts());
     assert!(bytes.starts_with(b"%PDF"), "must start with %PDF header");
     assert!(bytes.len() > 200, "must contain real content");
 }
@@ -114,7 +125,7 @@ fn render_pages_emits_pdf() {
 #[test]
 fn render_pages_multipage() {
     let pages = vec![sample(), sample(), sample()];
-    let bytes = render_pages(&pages);
+    let bytes = render_pages(&pages, &fixture_fonts());
     assert!(bytes.starts_with(b"%PDF"));
 }
 
@@ -123,14 +134,15 @@ fn pdf_is_deterministic() {
     // Nothing in the writer reads the clock or an RNG, and krilla's own serialization is ordered, so
     // two renders of the same pages must be byte-identical — the property every committed PDF
     // comparison depends on.
-    let a = render_pages(&[sample(), sample()]);
-    let b = render_pages(&[sample(), sample()]);
+    let fonts = fixture_fonts();
+    let a = render_pages(&[sample(), sample()], &fonts);
+    let b = render_pages(&[sample(), sample()], &fonts);
     assert_eq!(a, b, "the PDF writer must be deterministic");
 }
 
 #[test]
 fn an_empty_page_slice_still_emits_one_page() {
-    let bytes = render_pages(&[]);
+    let bytes = render_pages(&[], &FontSource::default());
     assert!(bytes.starts_with(b"%PDF"));
     assert!(bytes.len() > 200);
 }
@@ -146,8 +158,8 @@ fn a_degenerate_page_size_clamps_instead_of_losing_the_document() {
             height: Twips(-500),
         },
     );
-    let bytes =
-        try_render_pages(&[bad, sample()]).expect("a clamped page size must still serialize");
+    let bytes = try_render_pages(&[bad, sample()], &fixture_fonts())
+        .expect("a clamped page size must still serialize");
     assert!(bytes.starts_with(b"%PDF"));
     assert!(
         operator_listing(&bytes).contains(" TJ") || operator_listing(&bytes).contains(" Tj"),
@@ -158,14 +170,20 @@ fn a_degenerate_page_size_clamps_instead_of_losing_the_document() {
 #[test]
 fn the_failure_page_names_the_cause() {
     // The infallible entry points return this instead of degrading silently. It must be a valid PDF
-    // that draws glyphs, so the reader sees the message rather than a blank page.
-    let bytes = crate::writer_krilla::render_failure_page(&PdfError::Font("no glyf table".into()));
-    assert!(bytes.starts_with(b"%PDF"));
-    let content = operator_listing(&bytes);
-    assert!(
-        content.contains(" TJ") || content.contains(" Tj"),
-        "the failure page must draw its message: {content}"
-    );
+    // that draws glyphs, so the reader sees the message rather than a blank page — both when
+    // fonts are configured and when none are loaded.
+    for fonts in [FontSource::default(), fixture_fonts()] {
+        let bytes = crate::writer_krilla::render_failure_page(
+            &PdfError::Font("no glyf table".into()),
+            &fonts,
+        );
+        assert!(bytes.starts_with(b"%PDF"));
+        let content = operator_listing(&bytes);
+        assert!(
+            content.contains(" TJ") || content.contains(" Tj"),
+            "the failure page must draw its message: {content}"
+        );
+    }
 }
 
 /// A text run that follows a stroked path op (line/rule) must be drawn fill-only. Text carries no
@@ -194,7 +212,7 @@ fn text_after_line_is_fill_only() {
         character_spacing: Twips(0),
         source: None,
     }));
-    let bytes = render_page(&page);
+    let bytes = render_page(&page, &fixture_fonts());
     let content = operator_listing(&bytes);
     assert!(
         content.contains(" TJ") || content.contains(" Tj"),
@@ -368,7 +386,7 @@ fn justified_text_draws_its_inter_word_spaces() {
             character_spacing: Twips(spacing),
             source: None,
         }));
-        rpt_test_support::pdf::structure(&render_pages(&[page])).pages[0]
+        rpt_test_support::pdf::structure(&render_pages(&[page], &fixture_fonts())).pages[0]
             .shows
             .iter()
             .map(|s| s.text.clone())
@@ -453,7 +471,10 @@ fn a_solid_fill_paints_a_rect() {
 
 #[test]
 fn a_gradient_paints_an_axial_shading_rather_than_a_solid() {
-    let pdf = render_pages(&[one_op_page(filled_rect(gradient(0.0)))]);
+    let pdf = render_pages(
+        &[one_op_page(filled_rect(gradient(0.0)))],
+        &FontSource::default(),
+    );
     // A real PDF type-2 (axial) shading, reached through a shading pattern.
     assert_eq!(count(&pdf, "/ShadingType 2"), 1, "no axial shading emitted");
     assert_eq!(count(&pdf, "/PatternType 2"), 1, "no shading pattern");
@@ -475,7 +496,10 @@ fn the_gradient_angle_maps_to_the_documented_axis() {
     // Compared to a thousandth of a point: the writer works in f32, so an exact match would be
     // asserting on rounding rather than on the axis.
     let axis_is = |angle: f32, expected: [f64; 4]| {
-        let pdf = render_pages(&[one_op_page(filled_rect(gradient(angle)))]);
+        let pdf = render_pages(
+            &[one_op_page(filled_rect(gradient(angle)))],
+            &FontSource::default(),
+        );
         let got = shading_coords(&pdf).first().cloned().expect("a shading");
         assert_eq!(got.len(), 4, "{angle}°: {got:?}");
         for (g, e) in got.iter().zip(&expected) {
@@ -493,11 +517,14 @@ fn the_gradient_angle_maps_to_the_documented_axis() {
 
 #[test]
 fn a_hatch_paints_a_tiling_pattern() {
-    let pdf = render_pages(&[one_op_page(filled_rect(Fill::Hatch {
-        fg: BLACK,
-        bg: WHITE,
-        pattern: rpt_pages::HatchPattern::ForwardDiagonal,
-    }))]);
+    let pdf = render_pages(
+        &[one_op_page(filled_rect(Fill::Hatch {
+            fg: BLACK,
+            bg: WHITE,
+            pattern: rpt_pages::HatchPattern::ForwardDiagonal,
+        }))],
+        &FontSource::default(),
+    );
     assert_eq!(
         count(&pdf, "/PatternType 1"),
         1,
@@ -519,11 +546,14 @@ fn every_hatch_variant_renders_its_own_tiling_pattern() {
         rpt_pages::HatchPattern::Cross,
         rpt_pages::HatchPattern::DiagonalCross,
     ] {
-        let pdf = render_pages(&[one_op_page(filled_rect(Fill::Hatch {
-            fg: BLACK,
-            bg: WHITE,
-            pattern,
-        }))]);
+        let pdf = render_pages(
+            &[one_op_page(filled_rect(Fill::Hatch {
+                fg: BLACK,
+                bg: WHITE,
+                pattern,
+            }))],
+            &FontSource::default(),
+        );
         assert_eq!(count(&pdf, "/PatternType 1"), 1, "{pattern:?} drew no tile");
         let content = content_of(filled_rect(Fill::Hatch {
             fg: BLACK,
@@ -545,7 +575,7 @@ fn identical_hatches_share_one_pattern_object() {
     let two_pages = |a: Fill, b: Fill| {
         let mut page = one_op_page(filled_rect(a));
         page.push(filled_rect(b));
-        render_pages(&[page])
+        render_pages(&[page], &FontSource::default())
     };
     let same = two_pages(
         hatch(rpt_pages::HatchPattern::Cross),
@@ -571,10 +601,13 @@ fn identical_hatches_share_one_pattern_object() {
 /// axis to shade along, so it paints flat rather than emitting a degenerate shading.
 #[test]
 fn a_gradient_with_no_stops_falls_back_to_a_solid() {
-    let pdf = render_pages(&[one_op_page(filled_rect(Fill::LinearGradient {
-        stops: vec![],
-        angle_deg: 0.0,
-    }))]);
+    let pdf = render_pages(
+        &[one_op_page(filled_rect(Fill::LinearGradient {
+            stops: vec![],
+            angle_deg: 0.0,
+        }))],
+        &FontSource::default(),
+    );
     assert_eq!(count(&pdf, "/ShadingType 2"), 0, "shaded an empty gradient");
 }
 
@@ -640,90 +673,67 @@ fn render_family_with_fonts(family: &str, fonts: FontSource) -> Vec<u8> {
 }
 
 #[test]
-fn the_default_font_source_is_the_bundled_library() {
-    // Reproducibility over local fonts: an options-less caller must not embed whatever this machine
-    // happens to have installed, so the default is the bundled set and reading the host library is the
-    // explicit choice.
-    assert_eq!(PdfOptions::default().fonts, FontSource::Bundled);
-    let faces = embedded_faces(&render_pages(&[sample()]));
-    // `all` holds vacuously on a render that embedded no font at all, which is the regression this
-    // assertion is here to catch — so the face list must be non-empty first.
-    assert!(!faces.is_empty(), "the default render embedded no face");
-    assert!(
-        faces.iter().all(|f| f.starts_with("Liberation")),
-        "the default render must embed only bundled faces, got {faces:?}"
-    );
-    assert_eq!(
-        render_pages(&[sample()]),
-        try_render_pages_with_options(&[sample()], &BTreeMap::new(), &PdfOptions::default())
-            .expect("the sample page serializes"),
-        "the default options must render byte-identically to the options-less entry point"
-    );
+fn the_default_font_source_is_empty_and_refuses_text_without_fonts() {
+    assert!(PdfOptions::default().fonts.is_empty());
+    let err = try_render_pages(&[sample()], &FontSource::default())
+        .expect_err("rendering text without fonts must fail");
+    assert!(matches!(err, PdfError::Font(_)), "got {err:?}");
+    // Shape-only pages still succeed without fonts.
+    try_render_pages(&[translucent_page()], &FontSource::default())
+        .expect("shape-only page needs no fonts");
 }
 
 #[test]
-fn the_bundled_font_source_embeds_a_bundled_face() {
-    // The seam's whole point: with `Bundled`, the face the PDF embeds is one of this crate's own,
-    // whatever the host has installed — the only thing a committed PDF baseline can be blessed
-    // against. On a host with a real Arial (as here) the system render embeds `ArialMT` instead, so
-    // this assertion is what catches the seam being ignored.
-    let faces = embedded_faces(&render_sample_with_fonts(FontSource::Bundled));
-    assert!(!faces.is_empty(), "the bundled render embedded no face");
+fn dir_and_file_font_sources_embed_only_supplied_faces() {
+    let fonts = fixture_fonts();
+    let faces = embedded_faces(&render_sample_with_fonts(fonts.clone()));
+    assert!(!faces.is_empty(), "the dir render embedded no face");
     assert!(
         faces.iter().all(|f| f.starts_with("Liberation")),
-        "bundled render must embed only bundled faces, got {faces:?}"
+        "dir render must embed only supplied faces, got {faces:?}"
     );
-    // And it must be reproducible, which is the property the baseline actually rests on.
     assert_eq!(
-        render_sample_with_fonts(FontSource::Bundled),
-        render_sample_with_fonts(FontSource::Bundled),
-        "the bundled render must be byte-identical across renders"
+        render_sample_with_fonts(fonts.clone()),
+        render_sample_with_fonts(fonts),
+        "dir render must be byte-identical across renders"
     );
+
+    let single = FontSource::from_file(
+        rpt_test_support::fixture_fonts_dir().join("LiberationSans-Regular.ttf"),
+    );
+    let single_faces = embedded_faces(&render_sample_with_fonts(single));
+    assert_eq!(single_faces, vec!["LiberationSans"]);
 }
 
 #[test]
 fn the_font_source_picks_the_face_the_writer_subsets() {
-    // Render a family this host resolves to a face the bundled set does not have, through both
-    // sources: the embedded face name and the bytes must both change.
-    let families = families_the_bundled_set_lacks();
-    // A host with no such family cannot observe the seam at all, which would leave this test green
-    // having rendered nothing — so it fails instead, naming what is missing.
+    let families = families_the_fixture_set_lacks();
     assert!(
         !families.is_empty(),
-        "no installed family resolves to a face outside the bundled set, so `FontSource::System` is \
-         indistinguishable from `Bundled` here and this test would assert nothing; install any font \
-         that is not Liberation or DejaVu"
+        "no installed family resolves to a face outside the fixture set, so `FontSource::system()` \
+         is indistinguishable here; install any font that is not Liberation or DejaVu"
     );
+    let fixture = fixture_fonts();
+    let system = FontSource::system();
     for family in &families {
-        let system = render_family_with_fonts(family, FontSource::System);
-        let bundled = render_family_with_fonts(family, FontSource::Bundled);
+        let sys_pdf = render_family_with_fonts(family, system.clone());
+        let fix_pdf = render_family_with_fonts(family, fixture.clone());
         assert_ne!(
-            embedded_faces(&system),
-            embedded_faces(&bundled),
+            embedded_faces(&sys_pdf),
+            embedded_faces(&fix_pdf),
             "{family}: the font source must decide which face is embedded"
         );
         assert_ne!(
-            system, bundled,
+            sys_pdf, fix_pdf,
             "{family}: a different face, different bytes"
         );
     }
 }
 
-/// Every family whose host-resolved face differs from what the bundled set resolves it to, found by
-/// hashing both databases' resolved face bytes.
-///
-/// Families already present in `bundled` (such as a distro-packaged `DejaVu Sans` or `Liberation`
-/// face whose file bytes differ from the vendored copy while sharing the same PostScript name) are
-/// excluded, because `the_font_source_picks_the_face_the_writer_subsets` asserts the embedded
-/// PostScript name changes between `System` and `Bundled`.
-///
-/// Enumerated from the host database's own inventory rather than from a fixed candidate list: a list
-/// names the families one machine happened to have, and on a runner without them the whole check
-/// evaporates. Capped so the caller renders a bounded number of PDFs.
-fn families_the_bundled_set_lacks() -> Vec<String> {
+fn families_the_fixture_set_lacks() -> Vec<String> {
     let system = rpt_text::FontDb::with_system_fonts();
-    let bundled = rpt_text::FontDb::bundled();
-    let bundled_families: std::collections::HashSet<String> = bundled
+    let fixture = fixture_fonts().load();
+    let fixture_families: std::collections::HashSet<String> = fixture
         .inventory()
         .faces
         .into_iter()
@@ -748,9 +758,9 @@ fn families_the_bundled_set_lacks() -> Vec<String> {
     families
         .into_iter()
         .filter(|family| {
-            !bundled_families.contains(&family.to_ascii_lowercase())
+            !fixture_families.contains(&family.to_ascii_lowercase())
                 && match face_hash(&system, family) {
-                    Some(host) => Some(host) != face_hash(&bundled, family),
+                    Some(host) => Some(host) != face_hash(&fixture, family),
                     None => false,
                 }
         })
@@ -758,14 +768,14 @@ fn families_the_bundled_set_lacks() -> Vec<String> {
         .collect()
 }
 
-/// Render `sample()` against a conformance level, everything else at its default.
+/// Render `sample()` against a conformance level, with fixture fonts.
 fn render_conforming(level: Conformance) -> Result<Vec<u8>, PdfError> {
     try_render_pages_with_options(
         &[sample()],
         &BTreeMap::new(),
         &PdfOptions {
             conformance: level,
-            ..PdfOptions::default()
+            ..fixture_opts()
         },
     )
 }
@@ -802,7 +812,7 @@ fn conformance_is_off_by_default_and_costs_the_ordinary_render_nothing() {
     // one piece of metadata that could come from a clock.
     assert_eq!(PdfOptions::default().conformance, Conformance::None);
     assert_eq!(PdfOptions::default().created, None);
-    let plain = render_pages(&[sample()]);
+    let plain = render_pages(&[sample()], &fixture_fonts());
     assert_eq!(
         plain,
         render_conforming(Conformance::None).expect("the sample page serializes"),
@@ -829,7 +839,7 @@ fn render_with_producer(producer: Producer) -> Vec<u8> {
         &BTreeMap::new(),
         &PdfOptions {
             producer,
-            ..PdfOptions::default()
+            ..fixture_opts()
         },
     )
     .expect("the sample page serializes")
@@ -850,7 +860,7 @@ fn the_producer_identity_is_the_name_plus_the_workspace_version() {
 fn every_render_names_the_engine_that_produced_it() {
     // Provenance by default: a file found on its own must say what wrote it, in both places a reader
     // looks — the info dictionary and the XMP packet.
-    let pdf = render_pages(&[sample()]);
+    let pdf = render_pages(&[sample()], &fixture_fonts());
     let text = String::from_utf8_lossy(&pdf);
     assert!(
         text.contains(&format!("/Producer({RPT_RS_PRODUCER})")),
@@ -876,10 +886,10 @@ fn every_render_names_the_engine_that_produced_it() {
 fn naming_the_producer_costs_the_render_no_reproducibility() {
     // The identity is a build constant, not a clock or a host: the same pages must still render to
     // the same bytes, and the document must still carry no date it was never given.
-    let first = render_pages(&[sample()]);
+    let first = render_pages(&[sample()], &fixture_fonts());
     assert_eq!(
         first,
-        render_pages(&[sample()]),
+        render_pages(&[sample()], &fixture_fonts()),
         "two renders of the same pages must be byte-identical"
     );
     assert!(
@@ -1005,7 +1015,7 @@ fn an_explicit_date_reaches_the_document() {
                 minute: 5,
                 second: 6,
             }),
-            ..PdfOptions::default()
+            ..fixture_opts()
         },
     )
     .expect("the sample page conforms to PDF/A-2b");
@@ -1025,7 +1035,7 @@ fn an_explicit_date_reaches_the_document() {
         &BTreeMap::new(),
         &PdfOptions {
             created: Some(Timestamp::default()),
-            ..PdfOptions::default()
+            ..fixture_opts()
         },
     )
     .expect("the sample page serializes");
@@ -1184,6 +1194,14 @@ fn full_semantics() -> crate::Semantics {
 }
 
 fn render_tagged(opts: PdfOptions) -> Result<Vec<u8>, PdfError> {
+    let opts = if opts.fonts.is_empty() {
+        PdfOptions {
+            fonts: fixture_fonts(),
+            ..opts
+        }
+    } else {
+        opts
+    };
     try_render_pages_with_options(&[tagging_sample()], &BTreeMap::new(), &opts)
 }
 
@@ -1332,7 +1350,7 @@ fn a_documents_own_bands_satisfy_the_classification_a_tagging_level_needs() {
         &PdfOptions {
             conformance: Conformance::PdfUa1,
             semantics,
-            ..PdfOptions::default()
+            ..fixture_opts()
         },
     )
     .expect("a classified document needs no caller override");
@@ -1355,7 +1373,7 @@ fn a_documents_own_bands_satisfy_the_classification_a_tagging_level_needs() {
                 artifact_sections: None,
                 ..full_semantics()
             },
-            ..PdfOptions::default()
+            ..fixture_opts()
         },
     )
     .expect_err("an unclassified document cannot claim PDF/UA-1");
@@ -1389,7 +1407,7 @@ fn a_figure_without_alternate_text_fails_the_level_and_names_the_object() {
     let opts = PdfOptions {
         conformance: Conformance::PdfUa1,
         semantics: full_semantics(),
-        ..PdfOptions::default()
+        ..fixture_opts()
     };
     let err = try_render_pages_with_options(&[page.clone()], &BTreeMap::new(), &opts)
         .expect_err("an undescribed figure cannot be claimed accessible");
@@ -1489,7 +1507,7 @@ fn link_annotations_emit_uri_and_physical_rect_with_margin_and_y_flip() {
         ),
     });
 
-    let pdf = render_pages(&[p]);
+    let pdf = render_pages(&[p], &fixture_fonts());
     let parsed = rpt_test_support::pdf::structure(&pdf);
     assert_eq!(parsed.pages.len(), 1);
     assert_eq!(parsed.pages[0].links.len(), 1);
@@ -1546,7 +1564,7 @@ fn tagged_and_conforming_pdfs_support_bound_and_standalone_link_annotations() {
         &BTreeMap::new(),
         &PdfOptions {
             tagged: true,
-            ..PdfOptions::default()
+            ..fixture_opts()
         },
     )
     .expect("tagged link render succeeds");
@@ -1568,7 +1586,7 @@ fn tagged_and_conforming_pdfs_support_bound_and_standalone_link_annotations() {
             &PdfOptions {
                 conformance: level,
                 semantics: full_semantics(),
-                ..PdfOptions::default()
+                ..fixture_opts()
             },
         )
         .unwrap_or_else(|e| panic!("{level} failed with link annotations: {e}"));

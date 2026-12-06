@@ -11,9 +11,9 @@
 //! fetched directly and each subreport scope through [`LiveScopeData`].
 //!
 //! ## Driver abstraction
-//! [`Driver`] recognizes all the intended backends (postgres, mysql, mariadb, sqlite, mssql), chosen
-//! by the connection URL's scheme. Postgres and SQLite are implemented; the rest return a clear
-//! "recognized but not available in this build" error.
+//! [`Driver`] selects the live-database backend (`postgres`, `sqlite`, `mssql`) from the
+//! connection URL's scheme. Postgres and SQLite are compiled in by default; SQL Server (`mssql`) is
+//! opt-in via the `db-mssql` feature.
 
 #[cfg(feature = "db")]
 use crate::applog::Comp;
@@ -179,8 +179,6 @@ pub fn scope_server_key(database: &rpt_reader::model::Database) -> Option<String
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Driver {
     Postgres,
-    MySql,
-    MariaDb,
     Sqlite,
     MsSql,
 }
@@ -188,8 +186,7 @@ pub enum Driver {
 #[cfg(feature = "db")]
 impl Driver {
     /// Select the backend from a connection URL's scheme (the universal `DATABASE_URL` convention:
-    /// `postgres://…`, `mysql://…`, `sqlite://…`). Recognizes every intended backend even though
-    /// only [`Postgres`](Driver::Postgres) is implemented.
+    /// `postgres://…`, `sqlite://…`, `mssql://…`).
     pub fn from_url(url: &str) -> Result<Driver, RenderError> {
         let scheme = match url.split_once("://") {
             Some((s, _)) if !s.is_empty() => s.to_ascii_lowercase(),
@@ -201,12 +198,10 @@ impl Driver {
         };
         match scheme.as_str() {
             "postgres" | "postgresql" => Ok(Driver::Postgres),
-            "mysql" => Ok(Driver::MySql),
-            "mariadb" => Ok(Driver::MariaDb),
             "sqlite" | "sqlite3" => Ok(Driver::Sqlite),
             "mssql" | "sqlserver" => Ok(Driver::MsSql),
             other => Err(RenderError::Datasource(format!(
-                "unknown database URL scheme {other:?} (expected: postgres, mysql, mariadb, sqlite, mssql)"
+                "unknown database URL scheme {other:?} (expected: postgres, sqlite, mssql)"
             ))),
         }
     }
@@ -214,39 +209,19 @@ impl Driver {
     pub fn name(self) -> &'static str {
         match self {
             Driver::Postgres => "postgres",
-            Driver::MySql => "mysql",
-            Driver::MariaDb => "mariadb",
             Driver::Sqlite => "sqlite",
             Driver::MsSql => "mssql",
         }
     }
-
-    /// Whether the driver is recognized (its scheme is understood) but not yet implemented, as
-    /// opposed to implemented-but-not-compiled-in for this build.
-    fn recognized_unimplemented(self) -> bool {
-        match self {
-            // Postgres, SQLite and SQL Server are implemented (behind their db-* features).
-            Driver::Postgres | Driver::Sqlite | Driver::MsSql => false,
-            Driver::MySql | Driver::MariaDb => true,
-        }
-    }
 }
 
-/// The "driver not implemented yet" message.
+/// The "driver not compiled in for this build" message.
 #[cfg(feature = "db")]
 pub fn not_implemented(driver: Driver) -> String {
-    if driver.recognized_unimplemented() {
-        format!(
-            "the {} driver is recognized but not available in this build; \
-             postgres, sqlite and mssql are implemented",
-            driver.name()
-        )
-    } else {
-        format!(
-            "the {} driver is not available in this build",
-            driver.name()
-        )
-    }
+    format!(
+        "the {} driver is not available in this build",
+        driver.name()
+    )
 }
 
 /// Redact the password from a connection string for logging. Handles both forms the postgres client
@@ -282,7 +257,7 @@ fn redact_token(tok: &str) -> Option<String> {
 }
 
 /// The universal DB-connection env vars, in precedence order. Each carries a full connection URL
-/// whose scheme selects the backend (`postgres://…`, `mysql://…`, `sqlite://…`). Keeping the URL
+/// whose scheme selects the backend (`postgres://…`, `sqlite://…`, `mssql://…`). Keeping the URL
 /// (and any embedded password) in the environment rather than argv is the secure-by-default channel;
 /// securing the environment itself is the user's responsibility.
 #[cfg(feature = "db")]
@@ -441,7 +416,8 @@ pub fn fetch_scope(
         Driver::Sqlite => fetch_scope_sqlite(database, inputs, url, log, comment),
         #[cfg(feature = "db-mssql")]
         Driver::MsSql => fetch_scope_mssql(database, inputs, url, log, comment),
-        // A driver whose backend feature is not compiled in (or has no implementation yet).
+        // A driver whose backend feature is not compiled in (unreachable under `--all-features`).
+        #[allow(unreachable_patterns)]
         other => Err(RenderError::Datasource(not_implemented(*other))),
     };
     // The server key is known here and nowhere below, so a multi-source report's failure says which
@@ -919,26 +895,25 @@ mod tests {
             Driver::from_url("postgresql://h/db").unwrap(),
             Driver::Postgres
         );
-        assert_eq!(Driver::from_url("mysql://h/db").unwrap(), Driver::MySql);
         assert_eq!(
             Driver::from_url("sqlite:///tmp/x.db").unwrap(),
             Driver::Sqlite
         );
         assert_eq!(Driver::from_url("sqlserver://h/db").unwrap(), Driver::MsSql);
-        // unknown scheme and non-URL both error.
+        // unknown / unsupported schemes and non-URL both error.
+        assert!(Driver::from_url("mysql://h/db").is_err());
+        assert!(Driver::from_url("mariadb://h/db").is_err());
         assert!(Driver::from_url("oracle://h/db").is_err());
         assert!(Driver::from_url("host=h dbname=db").is_err());
     }
 
     #[cfg(feature = "db")]
     #[test]
-    fn unimplemented_drivers_are_recognized_but_unavailable() {
-        // Postgres, SQLite and SQL Server are implemented; MySQL is recognized but not yet available.
-        assert!(not_implemented(Driver::MySql).contains("recognized but not available"));
+    fn unavailable_driver_message_names_the_driver() {
         // SQL Server is implemented behind the opt-in `db-mssql` feature, so without it the driver is
-        // "not available in this build" rather than "recognized".
+        // "not available in this build".
         assert!(not_implemented(Driver::MsSql).contains("not available in this build"));
-        assert!(!not_implemented(Driver::MsSql).contains("recognized"));
+        assert!(not_implemented(Driver::MsSql).contains("mssql"));
     }
 
     /// Every driver hands the query builder the whole [`FetchInputs`] bundle and lets the dialect

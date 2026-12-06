@@ -170,7 +170,11 @@ fn subreport_figures_are_described_too() {
 fn a_derived_title_plus_a_caller_language_earns_pdf_ua_1() {
     let path = rpt_test_support::fixture("tests/fixtures/reports/worrall/AlphaISOsByCountry.rpt");
     let doc = rpt_render::ReportDocument::load(&path).expect("load");
-    let pages = doc.render();
+    let fonts = rpt_render::FontSource::from_dir(rpt_test_support::fixture_fonts_dir());
+    let pages = doc.render_with(rpt_render::RenderOptions {
+        fonts: fonts.clone(),
+        ..Default::default()
+    });
 
     let derived = semantics_of(doc.report());
     assert!(
@@ -181,6 +185,7 @@ fn a_derived_title_plus_a_caller_language_earns_pdf_ua_1() {
     let refused = rpt_render::try_render_document(
         &pages,
         &PdfOptions {
+            fonts: fonts.clone(),
             conformance: Conformance::PdfUa1,
             semantics: derived.clone(),
             ..Default::default()
@@ -195,6 +200,7 @@ fn a_derived_title_plus_a_caller_language_earns_pdf_ua_1() {
     let pdf = rpt_render::try_render_document(
         &pages,
         &PdfOptions {
+            fonts,
             conformance: Conformance::PdfUa1,
             semantics: Semantics {
                 language: Some("en-US".to_string()),

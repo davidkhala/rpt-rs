@@ -1513,6 +1513,7 @@ dependencies = [
  "cosmic-text",
  "fontdb",
  "rpt-pages",
+ "rpt-test-support",
  "ttf-parser",
 ]
 

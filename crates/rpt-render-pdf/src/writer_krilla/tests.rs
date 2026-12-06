@@ -15,7 +15,11 @@ const SIZE: f32 = 12.0;
 /// 0.5 pt = 10 twips per scalar — the spacing the `paragraph_typography` fixture stores.
 const SPACING_PT: f32 = 0.5;
 
-/// The single bundled face that covers `text` for `family`, loaded for shaping.
+fn fixture_fonts() -> FontSource {
+    FontSource::from_dir(rpt_test_support::fixture_fonts_dir())
+}
+
+/// The single fixture face that covers `text` for `family`, loaded for shaping.
 fn face_of(fonts: &mut FontCache, family: &str, text: &str) -> Rc<LoadedFace> {
     let spec = FontSpec {
         family: family.to_string(),
@@ -24,7 +28,7 @@ fn face_of(fonts: &mut FontCache, family: &str, text: &str) -> Rc<LoadedFace> {
     };
     let segments = fonts.db.segment_by_coverage(&spec, text);
     assert_eq!(segments.len(), 1, "{text:?} must shape in a single face");
-    fonts.face(segments[0].face).expect("a bundled face loads")
+    fonts.face(segments[0].face).expect("a fixture face loads")
 }
 
 /// Spacing is charged once per scalar of the run, the trailing one included — the producer's advance
@@ -32,9 +36,9 @@ fn face_of(fonts: &mut FontCache, family: &str, text: &str) -> Rc<LoadedFace> {
 #[test]
 fn character_spacing_is_charged_once_per_scalar_including_the_trailing_one() {
     let text = "Order Amount";
-    let mut fonts = FontCache::new(FontSource::Bundled);
+    let mut fonts = FontCache::new(&fixture_fonts());
     let face = face_of(&mut fonts, "Liberation Sans", text);
-    let shaper = Shaper::new(&face).expect("the bundled face parses for shaping");
+    let shaper = Shaper::new(&face).expect("the fixture face parses for shaping");
 
     let natural = shaper.shape(text, SIZE, 0.0).1;
     let spaced = shaper.shape(text, SIZE, SPACING_PT).1;
@@ -52,11 +56,11 @@ fn character_spacing_is_charged_once_per_scalar_including_the_trailing_one() {
 /// the per-glyph total is asserted *not* to reconcile so the loop cannot quietly adopt it.
 #[test]
 fn a_ligature_owes_spacing_for_every_scalar_it_covers() {
-    // DejaVu Sans is the bundled symbol face and the only one with a ligature table.
+    // DejaVu Sans is the fixture symbol face and the only one with a ligature table.
     let text = "office";
-    let mut fonts = FontCache::new(FontSource::Bundled);
+    let mut fonts = FontCache::new(&fixture_fonts());
     let face = face_of(&mut fonts, "DejaVu Sans", text);
-    let shaper = Shaper::new(&face).expect("the bundled face parses for shaping");
+    let shaper = Shaper::new(&face).expect("the fixture face parses for shaping");
 
     let (glyphs, natural) = shaper.shape(text, SIZE, 0.0);
     let scalars = text.chars().count();
@@ -122,7 +126,7 @@ fn the_content_stream_carries_the_spacing_between_glyphs() {
         character_spacing: Twips(10),
         source: None,
     }));
-    let listing = operator_listing(&crate::render_pages(&[page]));
+    let listing = operator_listing(&crate::render_pages(&[page], &fixture_fonts()));
     // -41.667 = -(10 twips / 20 twips-per-pt) / 12 pt × 1000, once after each of the first two
     // scalars; the trailing one moves the pen past the end of the run and needs no adjustment.
     assert!(

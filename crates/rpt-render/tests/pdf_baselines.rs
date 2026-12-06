@@ -107,10 +107,11 @@ fn listing_of(path: &Path, stem: &str) -> (String, usize) {
             ..Default::default()
         },
     );
+    let fixture_fonts = FontSource::from_dir(rpt_test_support::fixture_fonts_dir());
     let doc = render_dataset_with(
         report,
         &dataset,
-        Box::new(CosmicLayout::new(FontProvider::bundled())),
+        Box::new(CosmicLayout::new(FontProvider::from_source(&fixture_fonts))),
         Locale::default(),
         None,
         Some(as_of),
@@ -121,13 +122,11 @@ fn listing_of(path: &Path, stem: &str) -> (String, usize) {
         "{stem}: rendered pages carry no draw-ops"
     );
 
-    // `Bundled` is the default, but it is stated here because it is the property the whole baseline
-    // rests on: the embedded face must be this crate's own, not the host's installed one.
     let pdf = render_backend(
         &doc,
         &PdfBackend,
         &PdfOptions {
-            fonts: FontSource::Bundled,
+            fonts: fixture_fonts,
             ..Default::default()
         },
     );

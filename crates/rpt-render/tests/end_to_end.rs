@@ -27,9 +27,10 @@ fn pdf_hyperlink_annotations_match_crystal_fixtures() {
     use rpt_render::ReportDocument;
     use rpt_test_support::pdf::structure;
 
+    let fonts = rpt_render::FontSource::from_dir(rpt_test_support::fixture_fonts_dir());
     let render_pdf = |rel: &str| {
         let doc = ReportDocument::load(fixture(rel)).expect("load fixture");
-        doc.to_pdf()
+        doc.to_pdf(&fonts)
     };
 
     // synthetic/hyperlink.rpt -> 1 Website link to https://google.com.

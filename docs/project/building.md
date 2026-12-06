@@ -35,11 +35,11 @@ bash scripts/check-error-handling.sh    # discarded formula diagnostics; doubly-
 A third script, `scripts/check-release-version.sh v<x.y.z>`, guards a release rather than a change: it runs in CI only
 on a version tag (see [CI](#ci)) and is worth running by hand before pushing one.
 
-`THIRD-PARTY-NOTICES.md` is generated, not hand-edited — regenerate it with `scripts/gen-third-party-notices.sh`
-(needs `cargo install cargo-about --locked --features cli`) whenever a dependency is added, removed or bumped. It lists
-every crate linked into the binaries, across all five release targets, plus the two bundled font licences, and both the
-release archives and the Docker image ship it. `--check` fails if the committed file is stale; the release job runs
-that before creating a release.
+`THIRD-PARTY-NOTICES.md` is generated at release and Docker build time rather than committed to Git
+— run `cargo about generate --workspace --fail --locked --offline about.hbs -o THIRD-PARTY-NOTICES.md`
+(needs `cargo install cargo-about --locked --features cli`, plus `cargo fetch --locked` if running offline)
+whenever you want a local copy. It lists every crate linked into the binaries across all five
+release targets, and both the release archives and the Docker image ship it.
 
 The dependency guard exists because a member crate re-declaring a `[workspace.dependencies]` crate with a bare version
 silently compiles **two copies** that can drift apart — a failure that shows up as a baffling type mismatch, or worse,
@@ -47,9 +47,10 @@ as two font databases disagreeing.
 
 ## Docker
 
-A multistage build produces a `scratch` image containing the two statically linked binaries and, under
-`/usr/local/share/licenses/rpt-rs/`, the `LICENSE` and `THIRD-PARTY-NOTICES.md` the image redistributes on their
-behalf (there is no shell to read them with — extract them with `docker cp`):
+A multistage build compiles the two statically linked binaries, generates `THIRD-PARTY-NOTICES.md`
+inside the builder stage via `cargo-about` (`about.toml` + `about.hbs`), and copies the binaries plus
+`LICENSE` and `THIRD-PARTY-NOTICES.md` into a `scratch` image under `/usr/local/share/licenses/rpt-rs/`
+(there is no shell to read them with — extract them with `docker cp`):
 
 ```sh
 docker build -t rpt-rs .
@@ -59,12 +60,12 @@ Mount the directory holding the report as `/data` and run either of them:
 
 ```sh
 docker run --rm -v "$PWD:/data" rpt-rs rpt inspect report.rpt
-docker run --rm -v "$PWD:/data" rpt-rs rpt-render report.rpt -o out.pdf
+docker run --rm -v "$PWD:/data" -v "$PWD/fonts:/fonts" rpt-rs rpt-render report.rpt --font-dir /fonts -o out.pdf
 ```
 
-The image has no system fonts, and it does not need any: a render uses the metric-compatible Liberation faces bundled in
-`rpt-text` by default, so it produces the same output there as anywhere else. (Passing `--system-fonts` inside the image
-finds nothing to scan and falls back to the same bundled faces.)
+The image has no system fonts and bundles none — mount a font directory (such as the fixture fonts
+fetched with `scripts/fetch-test-fonts.sh`) and pass `--font-dir /fonts` (or `--font`) when
+rendering.
 
 ## Feature flags
 
@@ -91,24 +92,24 @@ whole render/data path plus its dependency-free leaves. Two crates are excluded 
 rather than by defect — `rpt-db-postgres`, `rpt-db-sqlite` and `rpt-db-mssql`. Native database clients live behind the
 `RowSource` trait precisely so the portable core never links them.
 
-Font handling needs no filesystem: the Liberation faces are compiled in with `include_bytes!`, and the bundled set is
-the default source. A WASM host gets real shaping and real metrics, not an approximation.
+Font handling needs no filesystem when supplied as bytes (`FontSource::from_bytes`); no fonts are
+compiled into the crate, and the OS is never scanned unless `FontSource::system()` is requested. A
+WASM host gets real shaping and real metrics from whatever font bytes it passes.
 
 `rpt-reader` and `rpt-json` happen to compile for wasm32 today but are **not** gated, because they are reader-side and
 their portability is not a promise — gating them would turn an accident into a contract.
 
 ## Fonts, and why a render can differ between machines
 
-By default a render uses the **bundled** Liberation/DejaVu faces, so the same report produces the same geometry
-everywhere. `rpt-render --system-fonts` opts into the host's installed library instead, which is what you want when the
-host has the report's real fonts — and which makes the output a property of that machine.
+No fonts are bundled in `rpt-render` and the host OS is **not** scanned by default. Supply fonts at
+runtime with `--font-dir <dir>` and/or `--font <file>`, or opt into the host's installed library
+with `rpt-render --system-fonts` (which makes the output a property of that machine).
 
 When something looks wrong, start here:
 
 ```sh
-rpt-render --list-fonts              # count, source, generic mappings, searched directories
-rpt-render --list-fonts -v           # every face with its path
-rpt-render --list-fonts --system-fonts -v
+rpt-render --list-fonts --font-dir ./fonts -v   # count, configured sources, generic mappings, faces
+rpt-render --list-fonts --system-fonts -v       # inspect the host's installed faces
 ```
 
 That prints the directories it searched **whether or not they exist**, which is usually the answer: a font that is
@@ -139,8 +140,9 @@ RPT_BLESS=1 cargo test -p rpt-render --test pdf_baselines
 **Read the diff before blessing.** A one-line change that moves forty unrelated values is the harness telling you the
 change was broader than you thought.
 
-Only `postgres_fixtures` needs a database. Every other harness — including the L3 typography one, whose fixtures bind no
-datasource — is hermetic and runs in the plain `cargo test` job.
+Only `postgres_fixtures` needs a database. The font/PDF baseline harnesses (L3 typography, L4a, L4b)
+read Liberation/DejaVu fixture fonts from `tests/fixtures/fonts/` — run `bash scripts/fetch-test-fonts.sh`
+(or `make fetch-fonts`) once locally to download them; CI runs that step automatically before `cargo test`.
 
 This table is the layer map; what each corpus *contains* — the Meridian universe, the deprecated legacy fixtures, and
 what every fixture at each layer buys — is [Testing the renderer](../rendering/09-testing-parity.md).
@@ -167,7 +169,8 @@ runnable locally with the tag you are about to push). The version has one source
 `[workspace.package] version` in the root `Cargo.toml`, inherited by every crate and compiled in as
 `CARGO_PKG_VERSION` — so the tag is verified against the manifest rather than injected into the build, and a mistyped
 tag fails before the release exists instead of shipping binaries whose `--version` names something else. It then
-checks that `THIRD-PARTY-NOTICES.md` still matches the lock file, since every archive ships a copy of it.
+generates `THIRD-PARTY-NOTICES.md` from `Cargo.lock` (using `about.toml` and `about.hbs`) and passes it
+to the per-target release jobs as a workflow artifact so every archive bundles the same copy.
 
 `render-fixtures` gating is deliberate despite needing a service container — it already runs on every push, so it costs
 no extra CI time, and for a release whose claim is that the render pipeline is trustworthy it is the most consequential

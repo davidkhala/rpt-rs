@@ -9,12 +9,13 @@
 //! supplied via a custom [`RowSource`] (`render_with`/`render_dataset_with`).
 //!
 //! ```no_run
-//! use rpt_render::ReportDocument;
+//! use rpt_render::{FontSource, ReportDocument};
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! // Load a report, render its saved data, and write the PDF bytes.
+//! // Load a report, supply a font directory, render its saved data, and write the PDF bytes.
 //! let doc = ReportDocument::load("report.rpt")?;
-//! std::fs::write("report.pdf", doc.to_pdf())?;
+//! let fonts = FontSource::from_dir("./fonts");
+//! std::fs::write("report.pdf", doc.to_pdf(&fonts))?;
 //! # Ok(())
 //! # }
 //! ```
@@ -136,26 +137,31 @@ impl ReportDocument {
     ///
     /// [`ExportError`] if `path` cannot be written. Rendering itself is infallible, so the write is
     /// the only thing that can fail.
-    pub fn export_pdf_to_disk(&self, path: impl AsRef<Path>) -> Result<(), ExportError> {
-        write_to_disk(path.as_ref(), &render_pdf(self.report()))
+    pub fn export_pdf_to_disk(
+        &self,
+        path: impl AsRef<Path>,
+        fonts: &FontSource,
+    ) -> Result<(), ExportError> {
+        write_to_disk(path.as_ref(), &render_pdf(self.report(), fonts))
     }
 
     /// The full report as PDF bytes (SDK: `ExportToStream(PortableDocFormat)`).
     ///
     /// ```no_run
-    /// # use rpt_render::ReportDocument;
+    /// # use rpt_render::{FontSource, ReportDocument};
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// let doc = ReportDocument::load("report.rpt")?;
-    /// std::fs::write("report.pdf", doc.to_pdf())?;
+    /// let fonts = FontSource::from_dir("./fonts");
+    /// std::fs::write("report.pdf", doc.to_pdf(&fonts))?;
     /// # Ok(())
     /// # }
     /// ```
     ///
-    /// Infallible: if krilla declines a resource (a host font it cannot embed, an asset whose pixels do
-    /// not decode) the bytes are a one-page PDF naming the failure. Use
-    /// [`try_render_pages_with_assets`] over [`render`]'s pages to get the [`PdfError`] instead.
-    pub fn to_pdf(&self) -> Vec<u8> {
-        render_pdf(self.report())
+    /// Infallible: if no fonts are loaded for text ops or krilla declines a resource, the bytes are
+    /// a one-page PDF naming the failure. Use [`try_render_document`] over [`render_with`]'s pages
+    /// to get the [`PdfError`] instead.
+    pub fn to_pdf(&self, fonts: &FontSource) -> Vec<u8> {
+        render_pdf(self.report(), fonts)
     }
 }
 
@@ -237,12 +243,12 @@ pub struct RenderOptions<'a> {
     pub as_of: Option<DateTimeSpecials>,
     /// Which face library the default text layout takes its metrics from — the half of the font stack
     /// that decides wrap points, can-grow heights and therefore pagination. Default:
-    /// [`FontSource::Bundled`], so the geometry is a property of the report rather than of the host's
-    /// installed faces; set [`FontSource::System`] to measure with the host's own library instead. The
-    /// backend's half is [`PdfOptions::fonts`] — set both the same way, or text is laid out to one
-    /// face's advances and drawn in another's. Ignored when the caller injects its own layout
-    /// ([`render_dataset_with`]), which brings whatever metrics source it was built on — the
-    /// approximate layout reads no fonts at all.
+    /// [`FontSource::default()`] (no fonts, no OS scan; falls back to [`ApproxLayout`] for Page-IR
+    /// layout). Supply font directories/files/bytes via [`FontSource`], or set [`FontSource::system()`]
+    /// to measure with the host's installed faces. The backend's half is [`PdfOptions::fonts`] — set
+    /// both the same way, or text is laid out to one face's advances and drawn in another's. Ignored
+    /// when the caller injects its own layout ([`render_dataset_with`]), which brings whatever metrics
+    /// source it was built on.
     pub fonts: FontSource,
 }
 
@@ -294,10 +300,10 @@ fn render_options(report: &Report, opts: RenderOptions) -> PagedDocument {
         // A caller-supplied dataset was built outside this function, so its pipeline diagnostics (if
         // any were collected) belong to that caller.
         RenderSource::Dataset(dataset) => {
-            layout_dataset(report, dataset, scope, locale, as_of, fonts)
+            layout_dataset(report, dataset, scope, locale, as_of, &fonts)
         }
         RenderSource::Rows(source) => {
-            build_and_lay_out(report, source, params, scope, locale, as_of, fonts)
+            build_and_lay_out(report, source, params, scope, locale, as_of, &fonts)
         }
         RenderSource::Saved => {
             let saved_holder;
@@ -308,7 +314,7 @@ fn render_options(report: &Report, opts: RenderOptions) -> PagedDocument {
                 }
                 None => &EmptySource,
             };
-            build_and_lay_out(report, source, params, scope, locale, as_of, fonts)
+            build_and_lay_out(report, source, params, scope, locale, as_of, &fonts)
         }
     }
 }
@@ -327,7 +333,7 @@ fn build_and_lay_out(
     scope: Option<&dyn ScopeData>,
     locale: Locale,
     as_of: DateTimeSpecials,
-    fonts: FontSource,
+    fonts: &FontSource,
 ) -> PagedDocument {
     let sink = CollectingSink::new();
     let dataset = build_dataset_opts(
@@ -383,7 +389,7 @@ fn layout_dataset(
     scope: Option<&dyn ScopeData>,
     locale: Locale,
     as_of: DateTimeSpecials,
-    fonts: FontSource,
+    fonts: &FontSource,
 ) -> PagedDocument {
     let formulas =
         compile_formulas_at(&report.data_definition, as_of).with_separators(separators_of(&locale));
@@ -417,17 +423,16 @@ pub fn render_dataset_with(
     rpt_layout::layout_scoped(report, dataset, &formulas, text_layout, scope, locale)
 }
 
-/// The default text layout: font-accurate cosmic-text over the face library `fonts` names.
-///
-/// Deliberately not a build choice: a font-accurate/approximate layout choice must never be a
-/// build-time flag, since two builds of the same commit could then paginate a report differently —
-/// not a difference worth shipping. The approximate layout stays available by passing it explicitly
-/// to [`render_dataset_with`] (what the data-driven baselines do), never through a silent
-/// build-time fallback.
-fn default_text_layout(fonts: FontSource) -> Box<dyn TextLayout> {
-    Box::new(rpt_text::CosmicLayout::new(
-        rpt_text::FontProvider::from_source(fonts),
-    ))
+/// The text layout for `fonts`: font-accurate cosmic-text when `fonts` configures at least one
+/// source, or [`ApproxLayout`] when `fonts` is empty.
+fn default_text_layout(fonts: &FontSource) -> Box<dyn TextLayout> {
+    if fonts.is_empty() {
+        Box::new(ApproxLayout)
+    } else {
+        Box::new(rpt_text::CosmicLayout::new(
+            rpt_text::FontProvider::from_source(fonts),
+        ))
+    }
 }
 
 /// The uniform backend trait plus the PDF backend, its option struct (including the [`FontSource`],
@@ -467,11 +472,15 @@ pub use rpt_render_pdf::{
 ///   disagrees with it.
 ///
 /// ```no_run
-/// use rpt_render::{semantics_of, Conformance, PdfOptions, ReportDocument, Semantics};
+/// use rpt_render::{semantics_of, Conformance, FontSource, PdfOptions, RenderOptions, ReportDocument, Semantics};
 ///
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// let doc = ReportDocument::load("report.rpt")?;
-/// let pages = doc.render();
+/// let fonts = FontSource::from_dir("./fonts");
+/// let pages = doc.render_with(RenderOptions {
+///     fonts: fonts.clone(),
+///     ..Default::default()
+/// });
 /// let semantics = Semantics {
 ///     // Only the caller knows this; the report does not state it.
 ///     language: Some("en-US".to_string()),
@@ -480,6 +489,7 @@ pub use rpt_render_pdf::{
 /// let pdf = rpt_render::try_render_document(
 ///     &pages,
 ///     &PdfOptions {
+///         fonts,
 ///         conformance: Conformance::PdfUa1,
 ///         semantics,
 ///         ..Default::default()
@@ -551,9 +561,23 @@ pub fn render_backend<B: PageBackend>(
 // byte-identical to the backend free functions by the `render_backend_seam_matches_free_functions`
 // test), so there is a single documented render path.
 
-/// Render the whole report to a single multi-page PDF document (bytes).
-pub fn render_pdf(report: &Report) -> Vec<u8> {
-    render_backend(&render(report), &PdfBackend, &PdfOptions::default())
+/// Render the whole report to a single multi-page PDF document (bytes) using `fonts`.
+pub fn render_pdf(report: &Report, fonts: &FontSource) -> Vec<u8> {
+    let doc = render_with(
+        report,
+        RenderOptions {
+            fonts: fonts.clone(),
+            ..Default::default()
+        },
+    );
+    render_backend(
+        &doc,
+        &PdfBackend,
+        &PdfOptions {
+            fonts: fonts.clone(),
+            ..Default::default()
+        },
+    )
 }
 
 /// The normalized Page-IR JSON for every page — a stable surface for diffing layout output across

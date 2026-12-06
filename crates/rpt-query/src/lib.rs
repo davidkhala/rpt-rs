@@ -10,7 +10,7 @@
 //! text-casts, and joins are dialect-correct; the DB driver (native-only) consumes the string it
 //! returns.
 //!
-//! Dialects: Postgres / SQLite / MySQL, via sea-query's per-dialect builders. Author-written
+//! Dialects: Postgres / SQLite (via sea-query's per-dialect builders) and SQL Server (T-SQL). Author-written
 //! command tables (Crystal SQL Commands) are passed through **verbatim** and cannot be expressed as
 //! a structured sea-query source, so a report containing one is rendered by the hand-rolled string
 //! path instead; fully-structured reports use sea-query.
@@ -34,8 +34,8 @@ pub use rpt_formula::eval::Value;
 
 use rpt_model::{Database, FieldValueType, Report, Table, TableJoinKind, TableLinkOperator};
 use sea_query::{
-    Alias, Asterisk, BinOper, Condition, Expr, JoinType, MysqlQueryBuilder, PostgresQueryBuilder,
-    Query, SimpleExpr, SqliteQueryBuilder,
+    Alias, Asterisk, BinOper, Condition, Expr, JoinType, PostgresQueryBuilder, Query, SimpleExpr,
+    SqliteQueryBuilder,
 };
 use std::collections::HashSet;
 
@@ -136,8 +136,8 @@ fn sanitize_sql_comment(s: &str) -> String {
 }
 
 /// The SQL dialect a generated query targets. The cast-to-text syntax differs across the backends
-/// (Postgres `x::text`, SQLite `CAST(x AS TEXT)`, MySQL `CAST(x AS CHAR)` — MySQL has no `AS TEXT`),
-/// as does identifier quoting (`"…"` vs MySQL's `` `…` ``). Structured queries are rendered by
+/// (Postgres `x::text`, SQLite `CAST(x AS TEXT)`, SQL Server `CONVERT`/`CAST`),
+/// as does identifier quoting (`"…"` vs SQL Server's `[…]`). Structured queries are rendered by
 /// sea-query's per-dialect builder so all of this is dialect-correct by construction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Dialect {
@@ -146,8 +146,6 @@ pub enum Dialect {
     Postgres,
     /// SQLite (`CAST(x AS TEXT)` casts, `"…"` quoting).
     Sqlite,
-    /// MySQL/MariaDB (`CAST(x AS CHAR)` casts, `` `…` `` quoting).
-    Mysql,
     /// Microsoft SQL Server (T-SQL): `[…]` quoting and a typed text conversion per column
     /// ([`Dialect::cast_value`]) so a number, date, time or flag arrives as the text `rpt-data` parses.
     /// Always built by the hand-rolled path (`sea-query` has no SQL Server backend).
@@ -162,7 +160,6 @@ impl Dialect {
         match self {
             Dialect::Postgres => format!("{expr}::text"),
             Dialect::Sqlite => format!("CAST({expr} AS TEXT)"),
-            Dialect::Mysql => format!("CAST({expr} AS CHAR)"),
             Dialect::MsSql => format!("CAST({expr} AS NVARCHAR(MAX))"),
         }
     }
@@ -210,11 +207,9 @@ impl Dialect {
     }
 
     /// Quote a SQL identifier for this dialect, escaping the embedded quote character by doubling it.
-    /// MySQL uses backticks (`` `…` ``), SQL Server brackets (`[…]`); every other dialect uses ANSI double
-    /// quotes (`"…"`).
+    /// SQL Server uses brackets (`[…]`); every other dialect uses ANSI double quotes (`"…"`).
     pub(crate) fn quote_ident(self, ident: &str) -> String {
         match self {
-            Dialect::Mysql => format!("`{}`", ident.replace('`', "``")),
             // Brackets, not double quotes: those need `QUOTED_IDENTIFIER ON`, which a bare TDS session
             // does not necessarily have.
             Dialect::MsSql => format!("[{}]", ident.replace(']', "]]")),
@@ -230,7 +225,7 @@ impl Dialect {
 
 /// The dialect-correct "cast this column to text" sea-query expression for the structured path.
 /// Postgres keeps the `x::text` operator form (byte-identical to the legacy builder and to the live
-/// `rpt-db-postgres` path); SQLite/MySQL use `CAST(x AS TEXT|CHAR)`. sea-query renders the qualified
+/// `rpt-db-postgres` path); SQLite uses `CAST(x AS TEXT)`. sea-query renders the qualified
 /// `"alias"."field"` reference (quoted per dialect) via the `$1` placeholder / column ref.
 // The per-dialect cast forms here, in `cast_raw_expr`, and in `Dialect::cast_text` duplicate the
 // same per-dialect logic.
@@ -239,7 +234,6 @@ fn cast_expr(dialect: Dialect, alias: &str, field: &str) -> SimpleExpr {
     match dialect {
         Dialect::Postgres => Expr::cust_with_expr("$1::text", colref),
         Dialect::Sqlite => colref.cast_as(Alias::new("TEXT")),
-        Dialect::Mysql => colref.cast_as(Alias::new("CHAR")),
         // Not reached: SQL Server is always built by hand (see `build_query_full`).
         Dialect::MsSql => colref.cast_as(Alias::new("NVARCHAR(MAX)")),
     }
@@ -253,7 +247,6 @@ fn cast_raw_expr(dialect: Dialect, raw: &str) -> SimpleExpr {
     match dialect {
         Dialect::Postgres => Expr::cust_with_expr("$1::text", inner),
         Dialect::Sqlite => inner.cast_as(Alias::new("TEXT")),
-        Dialect::Mysql => inner.cast_as(Alias::new("CHAR")),
         // Not reached: SQL Server is always built by hand (see `build_query_full`).
         Dialect::MsSql => inner.cast_as(Alias::new("NVARCHAR(MAX)")),
     }
@@ -483,7 +476,6 @@ fn build_sql_seaquery(
     match dialect {
         Dialect::Postgres => q.to_string(PostgresQueryBuilder),
         Dialect::Sqlite => q.to_string(SqliteQueryBuilder),
-        Dialect::Mysql => q.to_string(MysqlQueryBuilder),
         // Not reached: SQL Server is always built by hand (see `build_query_full`).
         Dialect::MsSql => q.to_string(PostgresQueryBuilder),
     }
@@ -568,7 +560,7 @@ fn add_link_conditions(mut cond: Condition, link: &rpt_model::TableLink) -> Cond
 /// Build the `SELECT` for a report that contains at least one command table, by hand (sea-query
 /// cannot wrap the author's raw SQL as a structured source). The command SQL is emitted verbatim as
 /// `(<command_text>) AS "alias"` by [`from_source`]; identifiers in the joins/casts are quoted per
-/// `dialect` (backticks for MySQL, ANSI double quotes otherwise).
+/// `dialect` (brackets for SQL Server, ANSI double quotes otherwise).
 fn build_sql_raw(
     database: &Database,
     order: &JoinOrder,
@@ -1390,15 +1382,6 @@ mod tests {
     }
 
     #[test]
-    fn mysql_snapshot_uses_backticks_and_cast_as_char() {
-        let q = build_query_in(&one_table_db(), Dialect::Mysql).unwrap();
-        assert_eq!(
-            q.sql,
-            "SELECT CAST(`countries`.`id` AS CHAR), CAST(`countries`.`name` AS CHAR) FROM `countries` AS `countries`"
-        );
-    }
-
-    #[test]
     fn sqlite_join_snapshot() {
         let db = Database {
             tables: vec![
@@ -1458,17 +1441,10 @@ mod tests {
         let mut t = table("cmd", &[("v", FieldValueType::Int32s)]);
         t.command_text = Some("SELECT foo FROM bar".into());
         db.tables = vec![t];
-        for d in [
-            Dialect::Postgres,
-            Dialect::Sqlite,
-            Dialect::Mysql,
-            Dialect::MsSql,
-        ] {
+        for d in [Dialect::Postgres, Dialect::Sqlite, Dialect::MsSql] {
             let q = build_query_in(&db, d).unwrap();
-            // The alias is quoted per dialect: backticks for MySQL, brackets for SQL Server, ANSI double
-            // quotes otherwise.
+            // The alias is quoted per dialect: brackets for SQL Server, ANSI double quotes otherwise.
             let expected = match d {
-                Dialect::Mysql => "FROM (SELECT foo FROM bar) AS `cmd`",
                 Dialect::MsSql => "FROM (SELECT foo FROM bar) AS [cmd]",
                 _ => r#"FROM (SELECT foo FROM bar) AS "cmd""#,
             };

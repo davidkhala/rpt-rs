@@ -17,15 +17,24 @@ RUN rustup target add x86_64-unknown-linux-musl
 RUN apt-get update && apt-get install -y --no-install-recommends musl-tools \
     && rm -rf /var/lib/apt/lists/*
 
+# Installed before `COPY . .` so Docker caches cargo-about across source changes.
+# Pinned to a release whose MSRV (1.88) stays below the builder image's Rust 1.92.
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    cargo install cargo-about --version 0.9.3 --locked --features cli
+
 COPY . .
 
 # Build with cached cargo registry and target directories for fast rebuilds. The
 # target dir is a cache mount (not persisted in the layer), so copy the finished
-# binaries out to /out where the final stage can pick them up.
+# binaries and generated notices out to /out where the final stage can pick them up.
+# `cargo fetch --locked` ensures all targets listed in about.toml are in the cache
+# before `cargo about generate ... --offline` runs.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     cargo build --release --target x86_64-unknown-linux-musl -p rpt-cli -p rpt-render-cli \
+    && cargo fetch --locked \
     && mkdir -p /out \
+    && cargo about generate --workspace --fail --locked --offline about.hbs -o /out/THIRD-PARTY-NOTICES.md \
     && cp target/x86_64-unknown-linux-musl/release/rpt \
           target/x86_64-unknown-linux-musl/release/rpt-render /out/
 
@@ -40,10 +49,11 @@ COPY --from=builder /out/rpt /out/rpt-render /usr/local/bin/
 # builder's (Debian ca-certificates) at the path rustls-native-certs probes first.
 COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 
-# The binaries link every dependency and embed the bundled fonts, so the image redistributes them
-# and owes their notices. `scratch` has no shell to read these with — they are here so that whoever
-# redistributes the image can extract them (`docker cp`) and satisfy the same conditions.
-COPY --from=builder /src/LICENSE /src/THIRD-PARTY-NOTICES.md /usr/local/share/licenses/rpt-rs/
+# The binaries statically link every dependency, so the image redistributes them and owes their
+# notices. `scratch` has no shell to read these with — they are here so that whoever redistributes
+# the image can extract them (`docker cp`) and satisfy the same conditions.
+# No fonts are bundled in the image; mount a font directory and pass `--font-dir /fonts` (or `--font`).
+COPY --from=builder /src/LICENSE /out/THIRD-PARTY-NOTICES.md /usr/local/share/licenses/rpt-rs/
 
 # MPL-2.0 §3.2(a) asks that a recipient of the executable form be told how to obtain the source. The
 # image carries no README to say so, so the label says it.

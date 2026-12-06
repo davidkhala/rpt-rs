@@ -36,14 +36,13 @@ Each stage is a crate with one job (see [the codebase](../project/codebase.md) f
 ## WASM targets
 
 The whole pipeline is WASM-safe, backend included: **`rpt-render-pdf`** (krilla + fontdb) compiles for
-`wasm32-unknown-unknown` unmodified. The *host font scan* is the one thing a WASM host does not get — and it is no
-longer something such a host has to work around, because the **bundled faces are the default on both halves of the font
-stack**
-(`RenderOptions::fonts` and `PdfOptions::fonts` both default to `FontSource::Bundled`), so nothing scans a filesystem
-unless a caller asks for `FontSource::System`. A host that needs real report fonts either injects them into a
-`CosmicLayout` (`load_font_bytes`) or stops at the Page IR and draws it itself. `rpt-render` has no features, so there
+`wasm32-unknown-unknown` unmodified. Because no fonts are bundled and a WASM host has no OS font
+registry (`RenderOptions::fonts` and `PdfOptions::fonts` both default to empty `FontSource::default()`),
+a WASM host supplies font bytes directly via `FontSource::from_bytes(...)` (or injects them into a
+`CosmicLayout` via `load_font_bytes` alongside `PdfOptions::fonts`), or stops at the Page IR and
+draws it itself. `rpt-render` has no features, so there
 is no build knob to get wrong: the font-accurate stack is always compiled, and a host that wants to supply its own faces
-injects a font-loaded `CosmicLayout` via `render_dataset_with`. The DB drivers are never a concern here: they are
+can use `FontSource::from_bytes` or inject a font-loaded `CosmicLayout` via `render_dataset_with`. The DB drivers are never a concern here: they are
 features of the **`rpt-render-cli`** binary, not of the `rpt-render` library, so the facade links no driver in any
 configuration. The `wasm` CI job compiles the WASM-safe crates for `wasm32-unknown-unknown` on every push, so an
 accidental native-dep leak fails CI.

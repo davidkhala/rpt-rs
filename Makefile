@@ -7,7 +7,7 @@ RPT_DB_PORT ?= 55432
 RPT_DB_URL  ?= postgres://rpt:rpt@localhost:$(RPT_DB_PORT)/rptfixtures
 export RPT_DB_URL
 
-.PHONY: db-up db-down test-fixtures bless-fixtures test-fixtures-clean
+.PHONY: db-up db-down test-fixtures bless-fixtures test-fixtures-clean fetch-fonts
 
 ## Start the test PostgreSQL (blocks until healthy).
 db-up:
@@ -28,3 +28,7 @@ bless-fixtures:
 ## One-shot: bring the DB up, run the corpus, tear it down.
 test-fixtures-clean: db-up
 	$(MAKE) test-fixtures; status=$$?; docker compose down; exit $$status
+
+## Download the Liberation + DejaVu fixture fonts for layout/PDF tests.
+fetch-fonts:
+	bash scripts/fetch-test-fonts.sh

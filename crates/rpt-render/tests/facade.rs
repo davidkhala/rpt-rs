@@ -12,7 +12,8 @@ fn report_document_facade_loads_and_exports() {
     assert!(n_formulas >= 1, "worrall has @CCTLD_formatted");
 
     // Export surface delegates to the render crates.
-    let pdf = doc.to_pdf();
+    let fonts = rpt_render::FontSource::from_dir(rpt_test_support::fixture_fonts_dir());
+    let pdf = doc.to_pdf(&fonts);
     // Any PDF version header (the krilla backend emits a newer version than the basic writer's 1.4).
     assert!(pdf.starts_with(b"%PDF-"), "PDF header");
     assert!(
@@ -27,16 +28,18 @@ fn report_document_facade_loads_and_exports() {
 fn exporting_to_disk_writes_a_pdf_and_names_the_path_it_cannot_write() {
     let path = rpt_test_support::fixture("tests/fixtures/reports/worrall/AlphaISOsByCountry.rpt");
     let doc = rpt_render::ReportDocument::load(&path).expect("load");
+    let fonts = rpt_render::FontSource::from_dir(rpt_test_support::fixture_fonts_dir());
 
     let out = std::env::temp_dir().join(format!("rpt-render-facade-{}.pdf", std::process::id()));
-    doc.export_pdf_to_disk(&out).expect("write the export");
+    doc.export_pdf_to_disk(&out, &fonts)
+        .expect("write the export");
     assert!(std::fs::read(&out)
         .expect("read back")
         .starts_with(b"%PDF-"));
     let _ = std::fs::remove_file(&out);
 
     let err = doc
-        .export_pdf_to_disk(out.join("no-such-directory/out.pdf"))
+        .export_pdf_to_disk(out.join("no-such-directory/out.pdf"), &fonts)
         .expect_err("a path under a missing directory cannot be written");
     assert!(err.to_string().contains("no-such-directory"), "{err}");
     assert!(
@@ -49,7 +52,7 @@ fn exporting_to_disk_writes_a_pdf_and_names_the_path_it_cannot_write() {
 /// one's name in plaintext (`/BaseFont/SHYXUL+LiberationSans`), so which face the writer actually
 /// resolved is directly observable in the bytes. The whitespace between a key and its name value is
 /// optional in PDF, so the name may be butted straight against the key.
-fn assert_only_bundled_faces(pdf: &[u8], what: &str) {
+fn assert_only_fixture_faces(pdf: &[u8], what: &str) {
     let text = String::from_utf8_lossy(pdf);
     let faces: Vec<&str> = text
         .split("/BaseFont")
@@ -67,31 +70,30 @@ fn assert_only_bundled_faces(pdf: &[u8], what: &str) {
         faces
             .iter()
             .all(|f| f.contains("Liberation") || f.contains("DejaVu")),
-        "{what} must embed only bundled faces, got {faces:?}"
+        "{what} must embed only supplied fixture faces, got {faces:?}"
     );
 }
 
-/// The zero-config render is reproducible: neither half of the font stack reads the host's installed
-/// library unless asked. The host library stays reachable — the same two fields set the other way —
-/// which is what makes this a default rather than a removed capability.
+/// The default `FontSource` is empty (performs no OS scan) and `FontSource::system()` opts in.
+/// Supplying explicit fixture fonts embeds only those faces without touching the host font library.
 #[test]
 fn the_default_render_reads_no_host_fonts() {
     use rpt_render::{FontSource, PdfBackend, PdfOptions, RenderOptions};
 
-    assert_eq!(RenderOptions::default().fonts, FontSource::Bundled);
-    assert_eq!(PdfOptions::default().fonts, FontSource::Bundled);
+    assert!(RenderOptions::default().fonts.is_empty());
+    assert!(PdfOptions::default().fonts.is_empty());
 
     let path = rpt_test_support::fixture("tests/fixtures/reports/worrall/AlphaISOsByCountry.rpt");
     let doc = rpt_render::ReportDocument::load(&path).expect("load");
-    assert_only_bundled_faces(&doc.to_pdf(), "the default render");
+    let fixture_fonts = FontSource::from_dir(rpt_test_support::fixture_fonts_dir());
+    assert_only_fixture_faces(&doc.to_pdf(&fixture_fonts), "the fixture dir render");
 
-    // Both halves opt back in from the facade: layout metrics via `RenderOptions::fonts`, embedded
-    // faces via `PdfOptions::fonts`. Which faces this host has is not asserted — that the opt-in is
-    // reachable and renders is.
+    // Both halves opt into system fonts from the facade: layout metrics via `RenderOptions::fonts`,
+    // embedded faces via `PdfOptions::fonts`.
     let paged = rpt_render::render_with(
         doc.report(),
         RenderOptions {
-            fonts: FontSource::System,
+            fonts: FontSource::system(),
             ..Default::default()
         },
     );
@@ -99,18 +101,15 @@ fn the_default_render_reads_no_host_fonts() {
         &paged,
         &PdfBackend,
         &PdfOptions {
-            fonts: FontSource::System,
+            fonts: FontSource::system(),
             ..Default::default()
         },
     );
     assert!(pdf.starts_with(b"%PDF-"));
 }
 
-/// A PDF whose bytes are a property of the report alone — not of the host's font library — needs both
-/// halves of the font stack injected: the layout's metrics (a bundled `CosmicLayout` via
-/// `render_dataset_with`) and the faces the backend embeds (`PdfOptions::fonts`). Both are reachable
-/// from the facade, which is what lets a committed PDF baseline be blessed on one machine and checked
-/// on another.
+/// A PDF whose bytes are a property of the report and the supplied font files alone — not of the
+/// host's font library — works through both `FontSource::from_dir` and `FontSource::from_file`.
 #[test]
 fn a_hermetic_pdf_is_reachable_through_the_facade() {
     use rpt_render::{
@@ -121,28 +120,35 @@ fn a_hermetic_pdf_is_reachable_through_the_facade() {
     let rpt = rpt_reader::Rpt::open(&path).expect("open");
     let report = rpt.report();
     let dataset = rpt_data::build_dataset(&rpt_data::EmptySource, &report.data_definition);
+    let fixture_fonts = FontSource::from_dir(rpt_test_support::fixture_fonts_dir());
     let paged = rpt_render::render_dataset_with(
         report,
         &dataset,
-        Box::new(CosmicLayout::new(FontProvider::bundled())),
+        Box::new(CosmicLayout::new(FontProvider::from_source(&fixture_fonts))),
         Locale::default(),
         None,
         Some(DateTimeSpecials::from_unix_seconds(0)),
     );
-    let bundled_opts = PdfOptions {
-        fonts: FontSource::Bundled,
+    let fixture_opts = PdfOptions {
+        fonts: fixture_fonts.clone(),
         ..Default::default()
     };
-    let pdf = rpt_render::render_backend(&paged, &PdfBackend, &bundled_opts);
+    let pdf = rpt_render::render_backend(&paged, &PdfBackend, &fixture_opts);
     assert!(pdf.starts_with(b"%PDF-"));
-    // Every embedded face must be one of the bundled ones: the host's own Arial/Times reaching the
-    // document would make the bytes a property of this machine.
-    assert_only_bundled_faces(&pdf, "a hermetic render");
+    assert_only_fixture_faces(&pdf, "a hermetic render");
     assert_eq!(
         pdf,
-        rpt_render::render_backend(&paged, &PdfBackend, &bundled_opts),
+        rpt_render::render_backend(&paged, &PdfBackend, &fixture_opts),
         "the hermetic render must be reproducible"
     );
+
+    // Single-file font source works without a directory or system fonts.
+    let single_file = FontSource::from_file(
+        rpt_test_support::fixture_fonts_dir().join("LiberationSans-Regular.ttf"),
+    );
+    let single_pdf = rpt_render::render_pdf(report, &single_file);
+    assert!(single_pdf.starts_with(b"%PDF-"));
+    assert_only_fixture_faces(&single_pdf, "single-file render");
 }
 
 /// The `PageBackend` seam must produce byte-identical output to the concrete free functions it
@@ -183,19 +189,23 @@ fn render_backend_seam_matches_free_functions() {
     };
 
     // The backend seam and the free function must produce the same bytes.
+    let fonts = rpt_render::FontSource::from_dir(rpt_test_support::fixture_fonts_dir());
     assert_eq!(
         rpt_render::render_backend(
             &doc,
             &rpt_render::PdfBackend,
-            &rpt_render::PdfOptions::default()
+            &rpt_render::PdfOptions {
+                fonts: fonts.clone(),
+                ..Default::default()
+            }
         ),
-        rpt_render_pdf::render_pages(&doc.pages),
+        rpt_render_pdf::render_pages(&doc.pages, &fonts),
     );
     // …and so must the fallible entry point the CLI uses, which is the same render without the
     // failure-page wrapper.
     assert_eq!(
-        rpt_render::try_render_pages_with_assets(&doc.pages, &doc.assets)
+        rpt_render::try_render_pages_with_assets(&doc.pages, &doc.assets, &fonts)
             .expect("this document must serialize"),
-        rpt_render_pdf::render_pages(&doc.pages),
+        rpt_render_pdf::render_pages(&doc.pages, &fonts),
     );
 }

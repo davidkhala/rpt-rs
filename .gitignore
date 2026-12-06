@@ -19,5 +19,8 @@ render-out/
 # Example programs are dev/scratch tools — kept on disk for `cargo run --example`, not tracked.
 **/examples/
 
-# Python bytecode from scripts/.
-__pycache__/
+# Test fixture fonts downloaded on demand by `scripts/fetch-test-fonts.sh`.
+/tests/fixtures/fonts/
+
+# Generated at release / Docker build time by `cargo about generate`.
+/THIRD-PARTY-NOTICES.md

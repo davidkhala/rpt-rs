@@ -16,14 +16,18 @@
 //! ## Flags
 //! - `--saved` / `--db` (mutually exclusive) — datasource selection; default (neither) is the
 //!   report's saved data if present, else empty (only static bands render).
-//! - `--list-fonts` — print the font library a render would use (face count, origins, searched
-//!   directories, generic mappings) and exit; needs no report. `-v` lists every face with its path.
+//! - `--list-fonts` — print the font library a render would use (face count, configured sources,
+//!   searched directories, generic mappings) and exit; needs no report. `-v` lists every face with
+//!   its path.
 //! - `--list-sources` — print the report's live data sources and the exact env var to set for each,
 //!   then exit without rendering.
 //! - `-p`, `--param Name=Value` — a report parameter; repeatable, and repeating one name builds a
 //!   multi-value parameter. Values are coerced to the declared type (see [`params`]).
 //! - `--locale <tag>` — locale for date/number formatting (e.g. `en-US`, `de-DE`).
-//! - `--system-fonts` — measure and embed the host's installed faces instead of the bundled ones (see
+//! - `--font-dir <dir>` — directory of font files (`.ttf`/`.otf`/`.ttc`/`.otc`) to load for layout
+//!   and PDF embedding; repeatable.
+//! - `--font <file>` — individual font file to load for layout and PDF embedding; repeatable.
+//! - `--system-fonts` — also scan and embed the host's installed faces (off by default; see
 //!   [Fonts](#fonts)).
 //! - `--pdfa <1b|2b|3b|1a|2a|3a>` — export against a PDF/A archival standard (see
 //!   [Archival](#archival-pdfa)); the `a` levels additionally require tagging.
@@ -44,7 +48,6 @@
 //! - `sqlite:///path/to/file.db` (or `sqlite::memory:`) — implemented.
 //! - `mssql://user:password@host:port/dbname` (or `sqlserver://`) — implemented behind the opt-in `db-mssql`
 //!   feature; `?encrypt=` and `?trust_cert=` options are documented in the `rpt-db-mssql` crate.
-//! - `mysql://`, `mariadb://` — recognized but not yet implemented.
 //!
 //! A single-server report reads `RPT_DB_URL`, falling back to `DATABASE_URL`. A report that spans
 //! multiple servers (via subreports) needs one URL per distinct server in `RPT_DB_URL_<SERVER>`,
@@ -56,12 +59,11 @@
 //! which overrides the `en-US` fallback. (See [`locale`].)
 //!
 //! ## Fonts
-//! By default both halves of the font stack — the metrics layout measures with and the faces the PDF
-//! embeds — come from the **bundled** Liberation/DejaVu set, so the same report and rows render to the
-//! same bytes on every machine. `--system-fonts` switches both halves to the host's installed library,
-//! which is what you want when the report's real faces are installed and fidelity matters more than
-//! reproducibility. Only Arial, Times New Roman and Courier New are metric-compatible with the bundled
-//! set, so for any other family the two modes lay text out differently.
+//! No fonts are bundled in the binary and the host OS is **not** scanned by default. Supply fonts at
+//! runtime with `--font-dir <dir>` and/or `--font <file>` (repeatable, in priority order: `--font`
+//! files first, then `--font-dir` directories), or opt into the host's installed library with
+//! `--system-fonts`. Both halves of the font stack — layout measurement and PDF embedding — use the
+//! exact same configured library.
 //!
 //! ## Archival (PDF/A)
 //! `--pdfa 1b|2b|3b` exports against the corresponding ISO 19005 level-B standard. It is a **checked
@@ -122,7 +124,7 @@ mod locale;
 mod output;
 mod params;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -144,8 +146,8 @@ const USAGE: &str = concat!(
 
 Opens the report, runs the data pipeline + layout engine, and writes the paginated result through
 the chosen backend. Rows come from the report's embedded saved data (default) or a live database
-(--db); text is laid out and embedded from the bundled faces, so the output is the same on every
-machine (--system-fonts uses the host's installed faces instead).
+(--db). Fonts are not bundled and the OS is not scanned by default: supply fonts via --font-dir /
+--font, or opt into --system-fonts.
 
 USAGE:
     rpt-render <file.rpt> [OPTIONS]
@@ -163,8 +165,8 @@ DATASOURCE (default: the report's saved data if present, else empty):
         --list-fonts       print the font library a render would use — how many faces, where they
                            came from, which directories were searched, and what the sans-serif /
                            serif / monospace generics resolve to — then exit. Needs no <file.rpt>.
-                           Add -v for a line per face with its path; add --system-fonts to list the
-                           host's library instead of the bundled one.
+                           Add -v for a line per face with its path; combines with --font-dir,
+                           --font, and --system-fonts.
 
 SELECTION:
         --selection <formula>  narrow the records the report shows with a Crystal-syntax record-selection
@@ -187,10 +189,12 @@ PAPER:
                            (the printer's default) uses US Letter under a North American locale
                            (en-US, en-CA, es-MX …) and A4 under any other.
 
-FONTS (default: the bundled Liberation/DejaVu faces, so the render is reproducible on any machine):
-        --system-fonts     lay out and embed the host's installed faces instead. Use it when the
-                           report's real fonts are installed and fidelity matters more than
-                           reproducibility; the output then depends on this machine's font library.
+FONTS (no fonts are bundled and the OS is not scanned by default; pass at least one):
+        --font-dir <dir>   scan <dir> for font files (.ttf, .otf, .ttc, .otc). Repeatable; loaded
+                           after --font files and before --system-fonts.
+        --font <file>      load an individual font file directly. Repeatable; highest priority.
+        --system-fonts     also scan and embed the host's installed faces. Without this, only
+                           --font and --font-dir fonts are used (reproducible across machines).
 
 ARCHIVAL (default: an ordinary PDF with no conformance claim):
         --pdfa <LEVEL>     export against the PDF/A standard of that part+level (ISO 19005-1/-2/-3).
@@ -252,27 +256,27 @@ LOGGING:
     -V, --version          show the version and exit
 
 EXAMPLES:
-    # Render the report's saved data to a PDF
-    rpt-render report.rpt -o out.pdf
+    # Render the report's saved data to a PDF using a local font directory
+    rpt-render report.rpt --font-dir ./fonts -o out.pdf
 
-    # Pass parameters (repeat a name for a multi-value parameter); pipe the PDF to stdout
-    rpt-render report.rpt -p AsOfDate=2026-01-31 -p Region=West -p Region=East > out.pdf
+    # Pass specific font files and parameters; pipe the PDF to stdout
+    rpt-render report.rpt --font ./MySans.ttf -p AsOfDate=2026-01-31 -p Region=West > out.pdf
 
     # Render from a live database with -v to see the SQL sent and timings
     RPT_DB_URL='postgres://rpt:secret@db.internal:5432/sales' \\
-        rpt-render report.rpt --db -o out.pdf -v
+        rpt-render report.rpt --db --font-dir ./fonts -o out.pdf -v
 
-    # Use the host's installed faces (this machine's Arial, Calibri, …) instead of the bundled ones
+    # Use the host's installed faces (this machine's Arial, Calibri, …)
     rpt-render report.rpt --system-fonts -o out.pdf
 
     # Export an archival PDF/A-2b; a document that does not meet the level fails instead of writing
-    rpt-render report.rpt --pdfa 2b -o archive.pdf
+    rpt-render report.rpt --font-dir ./fonts --pdfa 2b -o archive.pdf
 
     # Export an accessible PDF/UA-1; the language is not in the report, so it has to be stated
-    rpt-render report.rpt --pdfua --lang en-US -o accessible.pdf
+    rpt-render report.rpt --font-dir ./fonts --pdfua --lang en-US -o accessible.pdf
 
     # ...and a report with a chart needs that chart described (an empty text = decorative)
-    rpt-render report.rpt --pdfua --lang en-US --alt 'Chart1=Sales by region, 2019-2024' -o out.pdf
+    rpt-render report.rpt --font-dir ./fonts --pdfua --lang en-US --alt 'Chart1=Sales by region, 2019-2024' -o out.pdf
 
 DATABASE CONFIGURATION (--db):
     The connection is a single URL taken from the environment — RPT_DB_URL (or DATABASE_URL). It is
@@ -280,8 +284,6 @@ DATABASE CONFIGURATION (--db):
     shell history; securing the environment itself is up to you. The URL SCHEME selects the backend:
 
         postgres://user:password@host:port/dbname     (or postgresql://)   [implemented]
-        mysql://user:password@host:port/dbname                             [not yet]
-        mariadb://user:password@host:port/dbname                           [not yet]
         sqlite:///path/to/file.db  (or sqlite::memory:)                    [implemented]
         mssql://user:password@host:port/dbname        (or sqlserver://)    [implemented, --features db-mssql]
 
@@ -298,8 +300,7 @@ DATABASE CONFIGURATION (--db):
     postgres uses TLS per the URL's ?sslmode= (disable | prefer, the default | require); when TLS is used the server
     certificate is always verified against the OS trust store. Use ?sslmode=require for any remote server.
 
-    postgres, sqlite and mssql are implemented (mssql needs a build with --features db-mssql); mysql
-    and mariadb are recognized (the scheme is understood) but not yet implemented.
+    postgres, sqlite and mssql are implemented (mssql needs a build with --features db-mssql).
 
     MULTIPLE CONNECTIONS:
         A report (with its subreports) can read from more than one server. Each distinct SERVER gets
@@ -457,8 +458,11 @@ struct Cli {
 
     /// `--list-sources`: print the report's live data sources + the env var to set for each, then exit.
     list_sources: bool,
-    /// `--system-fonts`: take both halves of the font stack (layout metrics + embedded faces) from the
-    /// host's installed library instead of the bundled faces.
+    /// `--font-dir <dir>`: directories scanned for fonts, repeatable.
+    font_dirs: Vec<PathBuf>,
+    /// `--font <file>`: individual font files loaded directly, repeatable.
+    font_files: Vec<PathBuf>,
+    /// `--system-fonts`: also scan and embed the host's installed library.
     system_fonts: bool,
     /// `--pdfa <level>` / `--pdfua`: the archival or accessibility standard to export against,
     /// checked at serialization time. Default [`rpt_render::Conformance::None`] — an ordinary PDF.
@@ -479,10 +483,11 @@ impl Cli {
     /// The face library this run renders from — one value for both halves, so the metrics text is laid
     /// out to and the faces the PDF embeds can never disagree.
     fn fonts(&self) -> rpt_render::FontSource {
-        if self.system_fonts {
-            rpt_render::FontSource::System
-        } else {
-            rpt_render::FontSource::Bundled
+        rpt_render::FontSource {
+            dirs: self.font_dirs.clone(),
+            files: self.font_files.clone(),
+            bytes: Vec::new(),
+            use_system_fonts: self.system_fonts,
         }
     }
 
@@ -576,47 +581,96 @@ fn describe_semantics(cli: &Cli, semantics: &rpt_render::Semantics) -> String {
     )
 }
 
+/// Validate that every configured `--font-dir` is an existing directory and every `--font` is an
+/// existing file before building the font database.
+fn validate_font_paths(dirs: &[PathBuf], files: &[PathBuf]) -> Result<(), RenderError> {
+    for dir in dirs {
+        if !dir.is_dir() {
+            return Err(RenderError::Output(format!(
+                "--font-dir: {:?} is not an existing directory",
+                dir
+            )));
+        }
+    }
+    for file in files {
+        if !file.is_file() {
+            return Err(RenderError::Output(format!(
+                "--font: {:?} is not an existing file",
+                file
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Print the font library a render would actually use: how many faces, where they came from, which
 /// directories were searched, and what the three generics resolve to.
 ///
 /// Built from the same [`rpt_render::FontSource`] a render would build, so the listing cannot claim
 /// something the renderer does not see. `verbose` adds a line per face with its path.
-fn list_fonts_report(system_fonts: bool, verbose: bool) {
-    let source = if system_fonts {
-        rpt_render::FontSource::System
-    } else {
-        rpt_render::FontSource::Bundled
-    };
+fn list_fonts_report(source: &rpt_render::FontSource, verbose: bool) {
     let inv = source.load().inventory();
-    let (bundled, system) = (inv.bundled_count(), inv.system_count());
 
     println!(
-        "fonts: {} available ({bundled} bundled, {system} system) — source: {}{}",
+        "fonts: {} available ({} from files/dirs, {} in memory) — files: {}, dirs: {}, system: {}",
         inv.faces.len(),
-        if system_fonts { "system" } else { "bundled" },
-        if system_fonts {
-            ""
-        } else {
-            " (default; pass --system-fonts for the host's own faces)"
+        inv.file_count(),
+        inv.memory_count(),
+        source.files.len(),
+        source.dirs.len(),
+        if source.use_system_fonts { "yes" } else { "no" },
+    );
+    if source.is_empty() {
+        println!("no fonts configured; pass --font-dir <dir>, --font <file>, or --system-fonts");
+    } else {
+        println!(
+            "generics: sans-serif = {}, serif = {}, monospace = {}",
+            if inv.sans_serif.is_empty() {
+                "(none)"
+            } else {
+                &inv.sans_serif
+            },
+            if inv.serif.is_empty() {
+                "(none)"
+            } else {
+                &inv.serif
+            },
+            if inv.monospace.is_empty() {
+                "(none)"
+            } else {
+                &inv.monospace
+            },
+        );
+    }
+
+    if !source.files.is_empty() {
+        println!("\nconfigured font files:");
+        for file in &source.files {
+            println!("  {}", file.display());
         }
-    );
-    println!(
-        "generics: sans-serif = {}, serif = {}, monospace = {}",
-        inv.sans_serif, inv.serif, inv.monospace
-    );
+    }
+    if !source.dirs.is_empty() {
+        println!("\nconfigured font directories:");
+        for dir in &source.dirs {
+            println!("  {}", dir.display());
+        }
+    }
 
     // Printed whether or not a scan happened, and whether or not each exists: a directory that was
     // searched and found empty explains an absent font far better than its silent absence from a list.
     println!("\nsearched for system fonts:");
-    if system_fonts {
+    if source.use_system_fonts {
         for dir in rpt_render::system_font_dirs() {
             let mark = if dir.is_dir() { "found " } else { "missing" };
             println!("  [{mark}] {}", dir.display());
         }
     } else {
-        println!("  (none — the bundled faces are compiled in, so no directory is read)");
+        println!("  (none — pass --system-fonts to scan the host OS font directories)");
     }
 
+    if inv.faces.is_empty() {
+        return;
+    }
     if !verbose {
         println!("\nrun with -v for the per-face listing");
         return;
@@ -626,7 +680,7 @@ fn list_fonts_report(system_fonts: bool, verbose: bool) {
         let origin = match &f.path {
             Some(p) if f.index == 0 => p.display().to_string(),
             Some(p) => format!("{}#{}", p.display(), f.index),
-            None => "<compiled in>".to_string(),
+            None => "<in-memory>".to_string(),
         };
         println!(
             "  {:<28} {:<8} w{:<4} {:<10}{} {}",
@@ -681,6 +735,8 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Cli>, String>
     let mut output: Option<String> = None;
     let mut verbose = false;
     let mut quiet = false;
+    let mut font_dirs: Vec<PathBuf> = Vec::new();
+    let mut font_files: Vec<PathBuf> = Vec::new();
     let mut system_fonts = false;
     let mut pdfa: Option<rpt_render::Conformance> = None;
     let mut pdfua = false;
@@ -717,6 +773,8 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Cli>, String>
             "--locale" => locale = Some(take("--locale")?),
             "--paper" => paper = Some(parse_paper(&take("--paper")?)?),
             "--selection" => selection = Some(check_selection(&take("--selection")?)?),
+            "--font-dir" => font_dirs.push(PathBuf::from(take("--font-dir")?)),
+            "--font" => font_files.push(PathBuf::from(take("--font")?)),
             "--system-fonts" => system_fonts = true,
             "--pdfa" => pdfa = Some(parse_pdfa(&take("--pdfa")?)?),
             "--pdfua" => pdfua = true,
@@ -750,10 +808,17 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Cli>, String>
         }
     }
 
-    // `--list-fonts` answers "what faces does this machine offer", which is not a question about a
-    // report — so it prints and exits before the input is required, unlike `--list-sources`.
+    // `--list-fonts` answers "what faces does this font config load", which is not a question about
+    // a report — so it prints and exits before the input is required, unlike `--list-sources`.
     if list_fonts {
-        list_fonts_report(system_fonts, verbose);
+        validate_font_paths(&font_dirs, &font_files).map_err(|e| e.to_string())?;
+        let source = rpt_render::FontSource {
+            dirs: font_dirs,
+            files: font_files,
+            bytes: Vec::new(),
+            use_system_fonts: system_fonts,
+        };
+        list_fonts_report(&source, verbose);
         return Ok(None);
     }
 
@@ -800,6 +865,8 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Cli>, String>
         output,
         level,
         list_sources,
+        font_dirs,
+        font_files,
         system_fonts,
         conformance,
         tagged,
@@ -840,6 +907,15 @@ fn run(cli: &Cli, log: &Log) -> Result<(), RenderError> {
 
     // Resolve output destination + format first, so we can report them up front.
     let dest = resolve_output(cli)?;
+    validate_font_paths(&cli.font_dirs, &cli.font_files)?;
+    let fonts = cli.fonts();
+    if fonts.is_empty() {
+        return Err(RenderError::Output(
+            "no fonts configured: pass --font-dir <dir>, --font <file>, or --system-fonts \
+             (run `rpt-render --list-fonts` to inspect)"
+                .to_string(),
+        ));
+    }
     log.info(
         Comp::Render,
         format!(
@@ -859,19 +935,14 @@ fn run(cli: &Cli, log: &Log) -> Result<(), RenderError> {
     }
 
     let render_locale = resolve_locale(cli, log);
-    let fonts = cli.fonts();
     log.detail(
         Comp::Render,
-        match fonts {
-            rpt_render::FontSource::Bundled => {
-                "fonts: the bundled faces — reproducible on any machine (--system-fonts uses the \
-                 host's installed library)"
-            }
-            rpt_render::FontSource::System => {
-                "fonts: the host's installed library (--system-fonts) — the output depends on this \
-                 machine's faces"
-            }
-        },
+        format!(
+            "fonts: {} file(s), {} dir(s), system={}",
+            fonts.files.len(),
+            fonts.dirs.len(),
+            fonts.use_system_fonts
+        ),
     );
     // The archival claim is checked at serialization, so say up front what the render is committed to
     // — a later conformance failure then reads as this flag's consequence rather than a render bug.
@@ -1426,19 +1497,47 @@ mod tests {
         }
     }
 
-    /// The bundled faces are the default and `--system-fonts` is the opt-in, so a plain invocation
-    /// renders reproducibly and the host library is reachable but never implicit.
+    /// By default no fonts are configured and no host scan happens; `--font-dir`, `--font`, and
+    /// `--system-fonts` compose freely.
     #[test]
-    fn system_fonts_flag_is_the_opt_in() {
-        assert_eq!(
-            cli(&["r.rpt"]).fonts(),
-            rpt_render::FontSource::Bundled,
-            "the default must not read the host's font library"
+    fn font_flags_configure_font_source_without_implicit_system_scan() {
+        let default_fonts = cli(&["r.rpt"]).fonts();
+        assert!(
+            default_fonts.is_empty(),
+            "default must load no fonts or system scan"
         );
+        assert!(!default_fonts.use_system_fonts);
+
         assert_eq!(
             cli(&["r.rpt", "--system-fonts"]).fonts(),
-            rpt_render::FontSource::System
+            rpt_render::FontSource::system()
         );
+
+        let custom = cli(&[
+            "r.rpt",
+            "--font-dir",
+            "./fonts-a",
+            "--font-dir",
+            "./fonts-b",
+            "--font",
+            "./custom.ttf",
+            "--font",
+            "./extra.otf",
+        ])
+        .fonts();
+        assert_eq!(
+            custom,
+            rpt_render::FontSource {
+                dirs: vec![PathBuf::from("./fonts-a"), PathBuf::from("./fonts-b")],
+                files: vec![PathBuf::from("./custom.ttf"), PathBuf::from("./extra.otf")],
+                bytes: Vec::new(),
+                use_system_fonts: false,
+            }
+        );
+
+        let combined = cli(&["r.rpt", "--font-dir", "./fonts", "--system-fonts"]).fonts();
+        assert_eq!(combined.dirs, vec![PathBuf::from("./fonts")]);
+        assert!(combined.use_system_fonts);
     }
 
     /// `--pdfa` takes the PDF/A part+level, case-insensitively and with the prefix people write out of
@@ -1546,7 +1645,7 @@ mod tests {
         let opts = cli(&["r.rpt", "--pdfa", "2b", "--system-fonts"])
             .pdf_options(rpt_render::Semantics::default());
         assert_eq!(opts.conformance, rpt_render::Conformance::PdfA2b);
-        assert_eq!(opts.fonts, rpt_render::FontSource::System);
+        assert_eq!(opts.fonts, rpt_render::FontSource::system());
         assert_eq!(
             opts.created, None,
             "a render must not date itself from the host clock"

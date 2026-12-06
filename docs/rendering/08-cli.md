@@ -13,7 +13,7 @@ DATASOURCE (default: the report's saved data if present, else empty)
     --db               fetch rows live from the database URL(s) in the environment
     --list-sources     print the report's live sources + the env var to set for each, then exit
     --list-fonts       print the font library a render would use, then exit (needs no <file.rpt>);
-                       -v lists every face, --system-fonts lists the host's library instead
+                       -v lists every face; combines with --font-dir, --font, and --system-fonts
 
 PARAMETERS
     -p, --param Name=Value   repeatable; repeat a name for a multi-value parameter
@@ -21,8 +21,10 @@ PARAMETERS
 LOCALE
     --locale <tag>     e.g. en-US, de-DE (default: the host locale, else en-US)
 
-FONTS (default: the bundled faces, so the render is reproducible on any machine)
-    --system-fonts     lay out and embed the host's installed faces instead
+FONTS (no fonts are bundled and the OS is not scanned by default; pass at least one)
+    --font-dir <dir>   scan <dir> for font files (.ttf, .otf, .ttc, .otc); repeatable
+    --font <file>      load an individual font file directly; repeatable (highest priority)
+    --system-fonts     also scan and embed the host's installed faces
 
 OUTPUT
     -o, --output <path>  output file; '-' or omitted writes to stdout
@@ -91,19 +93,16 @@ margins.
 
 ## Fonts
 
-Both halves of the font stack — the metrics the layout engine measures with and the faces the PDF embeds — come from the
-**bundled** Liberation/DejaVu set by default, so the same report and the same rows produce the same pages and the same
-bytes on every machine. `--system-fonts` switches both halves to the host's installed library.
-
-Which one you want is a trade: the bundled Liberation faces are metric-compatible with **Arial, Times New Roman and
-Courier New and nothing else**, so a report in any other family lays out differently under the two modes. Reach for
-`--system-fonts` when the report's real fonts are installed on this machine and fidelity to them matters more than
-reproducibility — output then depends on the host's font library, which is exactly why it is not the default. `-v` logs
-which library the run used.
+No fonts are bundled in the binary and the host OS is **not** scanned by default. Supply fonts at runtime with
+`--font-dir <dir>` and/or `--font <file>` (repeatable, loaded in priority order: `--font` files first, then
+`--font-dir` directories), or opt into the host's installed library with `--system-fonts`. Both halves of the font stack
+— the metrics the layout engine measures with and the faces the PDF embeds — use the exact same configured library. `-v`
+logs the configured font counts.
 
 ```sh
-# Reproducible (default): the bundled faces, whatever this machine has installed
-rpt-render report.rpt -o out.pdf
+# Reproducible across machines: supply a font directory or specific font file
+rpt-render report.rpt --font-dir ./fonts -o out.pdf
+rpt-render report.rpt --font ./MySans.ttf -o out.pdf
 
 # This machine's real Arial / Calibri / …
 rpt-render report.rpt --system-fonts -o out.pdf
@@ -115,11 +114,11 @@ When a report has no saved data (or you pass `--db`), rows come from a live data
 taken **only from the environment**, never a command-line flag, so the password never appears in `ps` output or shell
 history. The URL **scheme** selects the backend:
 
-| Scheme                                                     | Status                          |
-|------------------------------------------------------------|---------------------------------|
-| `postgres://` (or `postgresql://`)                         | implemented                     |
-| `sqlite:///path/to/file.db` (or `sqlite::memory:`)         | implemented                     |
-| `mysql://` · `mariadb://` · `mssql://` (or `sqlserver://`) | recognized, not yet implemented |
+| Scheme                                             | Status                          |
+|----------------------------------------------------|---------------------------------|
+| `postgres://` (or `postgresql://`)                 | implemented                     |
+| `sqlite:///path/to/file.db` (or `sqlite::memory:`) | implemented                     |
+| `mssql://` (or `sqlserver://`)                     | implemented (`--features db-mssql`) |
 
 PostgreSQL connections use TLS according to the URL's `sslmode` query parameter: `disable` (never), `prefer` (the
 default: TLS when the server offers it, otherwise plaintext) or `require` (fail unless encrypted). Use `require` for any
@@ -166,8 +165,7 @@ differing, not a defect, and the failure says so.
 
 Conforming output differs from ordinary output by design: rasters embed with `/Interpolate false` (PDF/A forbids
 interpolation), and the file carries an output intent, XMP metadata and a creation date. The date defaults to the Unix
-epoch rather than the host clock, so a `--pdfa` render stays byte-reproducible for the same reason the bundled fonts are
-the default.
+epoch rather than the host clock, so a `--pdfa` render stays byte-reproducible when given deterministic font files.
 
 ## Tagged PDF and the accessible levels
 
