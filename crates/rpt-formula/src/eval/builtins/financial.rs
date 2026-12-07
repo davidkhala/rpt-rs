@@ -3,8 +3,8 @@
 //! convention (money paid out is negative) all follow the Excel/VB6 financial functions Crystal
 //! mirrors.
 
-use super::{bad_arg, mismatch, num_arg, opt_num};
-use crate::eval::{EvalError, Value};
+use super::{arg, bad_arg, mismatch, num_arg, opt_num};
+use crate::eval::{Date, EvalError, Value};
 
 /// The financial-family builtins. Wrapped by [`super::Builtin::Financial`] in the dispatch table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,6 +18,23 @@ pub(super) enum FinancialFn {
     Ddb,
     Sln,
     Syd,
+    Nper,
+    FVSchedule,
+    Effect,
+    Nominal,
+    DollarDe,
+    DollarFr,
+    IPmt,
+    PPmt,
+    ISPmt,
+    CumIPmt,
+    CumPrinc,
+    DB,
+    Mirr,
+    Xnpv,
+    TBillEq,
+    TBillPrice,
+    TBillYield,
 }
 
 /// Handle a financial builtin (routed here from [`super::call`]).
@@ -126,7 +143,324 @@ pub(super) fn call(b: FinancialFn, name: &str, args: &[Value]) -> Result<Value, 
                 (cost - salvage) * (life - period + 1.0) * 2.0 / (life * (life + 1.0)),
             ))
         }
+        B::Nper => {
+            let (rate, pmt_, pv_) = (
+                num_arg(name, args, 0)?,
+                num_arg(name, args, 1)?,
+                num_arg(name, args, 2)?,
+            );
+            let fv_ = opt_num(args, 3).unwrap_or(0.0);
+            let typ = if opt_num(args, 4).unwrap_or(0.0) == 1.0 {
+                1.0
+            } else {
+                0.0
+            };
+            nper(name, rate, pmt_, pv_, fv_, typ).map(Value::Number)
+        }
+        B::FVSchedule => {
+            let principal = num_arg(name, args, 0)?;
+            let sched = num_array(name, args.get(1))?;
+            Ok(Value::Number(
+                sched.iter().fold(principal, |acc, r| acc * (1.0 + r)),
+            ))
+        }
+        B::Effect => {
+            let nominal = num_arg(name, args, 0)?;
+            let npery = num_arg(name, args, 1)?.trunc();
+            if nominal <= 0.0 || npery < 1.0 || !nominal.is_finite() || !npery.is_finite() {
+                return Err(bad_arg(name, "requires nominal > 0 and npery >= 1"));
+            }
+            Ok(Value::Number((1.0 + nominal / npery).powf(npery) - 1.0))
+        }
+        B::Nominal => {
+            let effect = num_arg(name, args, 0)?;
+            let npery = num_arg(name, args, 1)?.trunc();
+            if effect <= 0.0 || npery < 1.0 || !effect.is_finite() || !npery.is_finite() {
+                return Err(bad_arg(name, "requires effect > 0 and npery >= 1"));
+            }
+            Ok(Value::Number(
+                npery * ((effect + 1.0).powf(1.0 / npery) - 1.0),
+            ))
+        }
+        B::DollarDe | B::DollarFr => {
+            let x = num_arg(name, args, 0)?;
+            let frac = num_arg(name, args, 1)?.trunc();
+            if frac < 0.0 || !frac.is_finite() {
+                return Err(bad_arg(name, "fraction must be positive"));
+            }
+            if frac == 0.0 {
+                return Err(EvalError::DivideByZero);
+            }
+            let mut scale = 10.0;
+            while scale < frac {
+                scale *= 10.0;
+            }
+            let whole = x.trunc();
+            let frac_part = x - whole;
+            let res = if matches!(b, B::DollarDe) {
+                whole + (frac_part * scale) / frac
+            } else {
+                whole + (frac_part * frac) / scale
+            };
+            Ok(Value::Number(res))
+        }
+        B::IPmt | B::PPmt => {
+            let (rate, per, nper_, pv_) = (
+                num_arg(name, args, 0)?,
+                num_arg(name, args, 1)?,
+                num_arg(name, args, 2)?,
+                num_arg(name, args, 3)?,
+            );
+            let fv_ = opt_num(args, 4).unwrap_or(0.0);
+            let typ = if opt_num(args, 5).unwrap_or(0.0) == 1.0 {
+                1.0
+            } else {
+                0.0
+            };
+            if nper_ <= 0.0 || per < 1.0 || per > nper_ {
+                return Err(bad_arg(name, "period out of range"));
+            }
+            let i = ipmt_val(rate, per, nper_, pv_, fv_, typ);
+            let res = if matches!(b, B::IPmt) {
+                i
+            } else {
+                pmt(rate, nper_, pv_, fv_, typ) - i
+            };
+            Ok(Value::Number(res))
+        }
+        B::ISPmt => {
+            let (rate, per, nper_, pv_) = (
+                num_arg(name, args, 0)?,
+                num_arg(name, args, 1)?,
+                num_arg(name, args, 2)?,
+                num_arg(name, args, 3)?,
+            );
+            if nper_ == 0.0 {
+                return Err(EvalError::DivideByZero);
+            }
+            Ok(Value::Number(pv_ * rate * (per / nper_ - 1.0)))
+        }
+        B::CumIPmt | B::CumPrinc => {
+            cum_sched(matches!(b, B::CumIPmt), name, args).map(Value::Number)
+        }
+        B::DB => {
+            let (cost, salvage, life, period) = (
+                num_arg(name, args, 0)?,
+                num_arg(name, args, 1)?,
+                num_arg(name, args, 2)?,
+                num_arg(name, args, 3)?,
+            );
+            let month = opt_num(args, 4).unwrap_or(12.0);
+            db_dep(name, cost, salvage, life, period, month).map(Value::Number)
+        }
+        B::Mirr => {
+            let flows = num_array(name, args.first())?;
+            let frate = num_arg(name, args, 1)?;
+            let rrate = num_arg(name, args, 2)?;
+            mirr(name, &flows, frate, rrate).map(Value::Number)
+        }
+        B::Xnpv => {
+            let rate = num_arg(name, args, 0)?;
+            let flows = num_array(name, args.get(1))?;
+            let dates = date_array(name, args.get(2))?;
+            xnpv(name, rate, &flows, &dates).map(Value::Number)
+        }
+        B::TBillEq => {
+            let s = date_of_val(name, arg(name, args, 0)?)?;
+            let m = date_of_val(name, arg(name, args, 1)?)?;
+            let discount = num_arg(name, args, 2)?;
+            let dsm = (m.to_days() - s.to_days()) as f64;
+            if !(0.0..=365.0).contains(&dsm) || discount <= 0.0 {
+                return Err(bad_arg(name, "invalid settlement/maturity or discount"));
+            }
+            let denom = 360.0 - discount * dsm;
+            if denom <= 0.0 {
+                return Err(bad_arg(name, "discount too large for term"));
+            }
+            Ok(Value::Number((365.0 * discount) / denom))
+        }
+        B::TBillPrice => {
+            let s = date_of_val(name, arg(name, args, 0)?)?;
+            let m = date_of_val(name, arg(name, args, 1)?)?;
+            let discount = num_arg(name, args, 2)?;
+            let dsm = (m.to_days() - s.to_days()) as f64;
+            if !(0.0..=365.0).contains(&dsm) || discount <= 0.0 {
+                return Err(bad_arg(name, "invalid settlement/maturity or discount"));
+            }
+            let price = 100.0 * (1.0 - discount * dsm / 360.0);
+            if price <= 0.0 {
+                return Err(bad_arg(name, "price must be positive"));
+            }
+            Ok(Value::Number(price))
+        }
+        B::TBillYield => {
+            let s = date_of_val(name, arg(name, args, 0)?)?;
+            let m = date_of_val(name, arg(name, args, 1)?)?;
+            let pr = num_arg(name, args, 2)?;
+            let dsm = (m.to_days() - s.to_days()) as f64;
+            if dsm <= 0.0 || dsm > 365.0 || pr <= 0.0 {
+                return Err(bad_arg(name, "invalid settlement/maturity or price"));
+            }
+            Ok(Value::Number(((100.0 - pr) / pr) * (360.0 / dsm)))
+        }
     }
+}
+
+fn date_of_val(name: &str, v: &Value) -> Result<Date, EvalError> {
+    match v {
+        Value::Date(d) | Value::DateTime(d, _) => Ok(*d),
+        v => Err(mismatch(name, v)),
+    }
+}
+
+fn date_array(name: &str, arg: Option<&Value>) -> Result<Vec<Date>, EvalError> {
+    match arg {
+        Some(Value::Array(a)) => a.iter().map(|v| date_of_val(name, v)).collect(),
+        Some(v) => Err(mismatch(name, v)),
+        None => Err(bad_arg(name, "expects an array of dates")),
+    }
+}
+
+fn nper(name: &str, rate: f64, pmt: f64, pv: f64, fv: f64, typ: f64) -> Result<f64, EvalError> {
+    if rate == 0.0 {
+        if pmt == 0.0 {
+            return Err(bad_arg(name, "zero payment at zero rate"));
+        }
+        return Ok(-(pv + fv) / pmt);
+    }
+    if rate <= -1.0 {
+        return Err(bad_arg(name, "rate must be greater than -1"));
+    }
+    let z = pmt * (1.0 + rate * typ) / rate;
+    let ratio = (z - fv) / (pv + z);
+    if ratio <= 0.0 || !ratio.is_finite() {
+        return Err(bad_arg(name, "no real solution for NPER"));
+    }
+    Ok(ratio.ln() / (1.0 + rate).ln())
+}
+
+fn ipmt_val(rate: f64, per: f64, nper: f64, pv: f64, fv_val: f64, typ: f64) -> f64 {
+    if typ == 1.0 && per == 1.0 {
+        return 0.0;
+    }
+    let p = pmt(rate, nper, pv, fv_val, typ);
+    fv(rate, per - 1.0, p, pv, typ) * rate / (1.0 + rate * typ)
+}
+
+fn cum_sched(is_interest: bool, name: &str, args: &[Value]) -> Result<f64, EvalError> {
+    let rate = num_arg(name, args, 0)?;
+    let nper_raw = num_arg(name, args, 1)?;
+    let pv = num_arg(name, args, 2)?;
+    let start_raw = num_arg(name, args, 3)?;
+    let end_raw = num_arg(name, args, 4)?;
+    let typ = num_arg(name, args, 5)?;
+    if ![rate, nper_raw, pv, start_raw, end_raw, typ]
+        .iter()
+        .all(|v| v.is_finite())
+    {
+        return Err(bad_arg(name, "non-finite argument"));
+    }
+    let nper = nper_raw.trunc();
+    let start = start_raw.trunc();
+    let end = end_raw.trunc();
+    if rate <= 0.0
+        || pv <= 0.0
+        || nper < 1.0
+        || start < 1.0
+        || end < start
+        || end > nper
+        || (typ != 0.0 && typ != 1.0)
+    {
+        return Err(bad_arg(name, "invalid schedule parameters"));
+    }
+    let p_total = pmt(rate, nper, pv, 0.0, typ);
+    let mut sum = 0.0;
+    for per in (start as i64)..=(end as i64) {
+        let i = ipmt_val(rate, per as f64, nper, pv, 0.0, typ);
+        sum += if is_interest { i } else { p_total - i };
+    }
+    Ok(sum)
+}
+
+fn db_dep(
+    name: &str,
+    cost: f64,
+    salvage: f64,
+    life: f64,
+    period: f64,
+    month: f64,
+) -> Result<f64, EvalError> {
+    if cost < 0.0 || salvage < 0.0 || life <= 0.0 || period < 1.0 || !(1.0..=12.0).contains(&month)
+    {
+        return Err(bad_arg(name, "invalid depreciation parameters"));
+    }
+    let max_per = if month == 12.0 { life } else { life + 1.0 };
+    if period > max_per {
+        return Err(bad_arg(name, "period exceeds life"));
+    }
+    if cost == 0.0 {
+        return Ok(0.0);
+    }
+    let rate = ((1.0 - (salvage / cost).powf(1.0 / life)) * 1000.0).round() / 1000.0;
+    let target = period.trunc() as u64;
+    let mut total_dep = 0.0;
+    let mut dep = 0.0;
+    for p in 1..=target {
+        dep = if p == 1 {
+            cost * rate * month / 12.0
+        } else if (p as f64) > life {
+            (cost - total_dep) * rate * (12.0 - month) / 12.0
+        } else {
+            (cost - total_dep) * rate
+        };
+        total_dep += dep;
+    }
+    Ok(dep)
+}
+
+fn mirr(name: &str, flows: &[f64], frate: f64, rrate: f64) -> Result<f64, EvalError> {
+    if flows.len() < 2 {
+        return Err(bad_arg(name, "needs at least 2 cash flows"));
+    }
+    if frate == -1.0 || rrate == -1.0 {
+        return Err(bad_arg(name, "rate cannot be -1"));
+    }
+    let n = flows.len();
+    let mut neg_pv = 0.0;
+    let mut pos_fv = 0.0;
+    for (i, &cf) in flows.iter().enumerate() {
+        if cf < 0.0 {
+            neg_pv += cf / (1.0 + frate).powi(i as i32);
+        } else if cf > 0.0 {
+            pos_fv += cf * (1.0 + rrate).powi((n - 1 - i) as i32);
+        }
+    }
+    if neg_pv >= 0.0 || pos_fv <= 0.0 {
+        return Err(bad_arg(
+            name,
+            "requires at least one positive and one negative cash flow",
+        ));
+    }
+    Ok((-pos_fv / neg_pv).powf(1.0 / (n - 1) as f64) - 1.0)
+}
+
+fn xnpv(name: &str, rate: f64, flows: &[f64], dates: &[Date]) -> Result<f64, EvalError> {
+    if rate <= -1.0 {
+        return Err(bad_arg(name, "rate must be greater than -1"));
+    }
+    if flows.is_empty() || flows.len() != dates.len() {
+        return Err(bad_arg(
+            name,
+            "values and dates must be non-empty and equal length",
+        ));
+    }
+    let d0 = dates[0].to_days();
+    let sum = flows
+        .iter()
+        .zip(dates.iter())
+        .map(|(&v, &d)| v / (1.0 + rate).powf((d.to_days() - d0) as f64 / 365.0))
+        .sum();
+    Ok(sum)
 }
 
 /// The array-of-numbers argument shared by `NPV`/`IRR`.
@@ -293,5 +627,99 @@ mod tests {
             run("NPV(0.1, 5)"),
             Err(EvalError::TypeMismatch { .. })
         ));
+    }
+
+    fn exact(src: &str, expected: f64) {
+        let got = num(src);
+        assert!(
+            (got - expected).abs() < 1e-9,
+            "`{src}` → {got}, expected {expected}"
+        );
+    }
+
+    #[test]
+    fn nper_fvschedule_effect_nominal_and_dollars() {
+        exact("Nper(0, -100, 1000)", 10.0);
+        approx("Nper(0.05/12, -299.7085, 10000)", 36.0);
+        exact("FVSchedule(1000, [0.05, 0.10])", 1155.0);
+
+        let eff = num("Effect(0.0525, 4)");
+        exact(&format!("Nominal({eff}, 4)"), 0.0525);
+        exact("DollarDe(1.1, 8)", 1.125);
+        exact("DollarFr(-1.02, 16)", -1.0032);
+        exact("DollarDe(1.5, 10)", 1.5);
+        assert_eq!(run("DollarDe(1.1, 0)"), Err(EvalError::DivideByZero));
+        assert!(matches!(
+            run("DollarFr(1.1, -2)"),
+            Err(EvalError::BadArg(_))
+        ));
+    }
+
+    #[test]
+    fn ipmt_ppmt_ispmt_cumipmt_cumprinc() {
+        exact("PPmt(0.0875/12, 1, 36, 5000, 8000, 1)", -350.992937038239);
+        exact("IPmt(0.05/12, 1, 12, 1000, 0, 1)", 0.0);
+        exact("ISPmt(0.10/12, 1, 36, 100000)", -810.1851851851852);
+
+        exact("CumIPmt(0.055/12, 24, 5000, 4, 6, 1)", -57.5412415342252);
+        // Fractional bounds truncate toward zero; period 1 of type=1 has zero interest.
+        exact("CumIPmt(0.05/12, 12, 1000, 1.5, 1.5, 1)", 0.0);
+        let full_princ = num("CumPrinc(0.05/12, 12, 1000, 1, 12, 0)");
+        assert!(
+            (full_princ + 1000.0).abs() < 1e-9,
+            "full_princ={full_princ}"
+        );
+
+        // MS-OI29500 upper bound and non-finite guards.
+        assert!(matches!(
+            run("CumIPmt(0.05/12, 12, 1000, 1, 15, 0)"),
+            Err(EvalError::BadArg(_))
+        ));
+        assert!(matches!(
+            run("CumPrinc(0.05/12, 12, 1000, 1, 15, 0)"),
+            Err(EvalError::BadArg(_))
+        ));
+        assert!(matches!(
+            run("CumIPmt(0.05/12, 12, Exp(800), 1, 2, 0)"),
+            Err(EvalError::BadArg(_))
+        ));
+        let nan_ctx = crate::eval::MapContext::default().with_field(
+            crate::token::RefKind::Field,
+            "t.nan",
+            Value::Number(f64::NAN),
+        );
+        let (ast, diags) = parse("CumIPmt(0.05/12, 12, {t.nan}, 1, 2, 0)", Syntax::Crystal);
+        assert!(diags.is_empty());
+        assert!(matches!(eval(&ast, &nan_ctx), Err(EvalError::BadArg(_))));
+    }
+
+    #[test]
+    fn db_mirr_xnpv_and_tbills() {
+        // DB with 7-month first year and tail period 7.
+        exact("DB(1000000, 100000, 6, 1, 7)", 186083.33333333334);
+        exact("DB(1000000, 100000, 6, 7, 7)", 15845.098473848071);
+        approx(
+            "MIRR([-120000, 39000, 30000, 21000, 37000, 46000], 0.10, 0.12)",
+            0.126094,
+        );
+        approx(
+            "XNPV(0.09, [-10000, 2750, 4250, 3250, 2750], [#1/1/2008#, #3/1/2008#, #10/30/2008#, #2/15/2009#, #4/1/2009#])",
+            2086.6476,
+        );
+        assert!(matches!(
+            run("XNPV(0.09, [100], [39448])"),
+            Err(EvalError::TypeMismatch { .. })
+        ));
+        let p = num("TBillPrice(#3/31/2008#, #6/1/2008#, 0.09)");
+        exact("TBillPrice(#3/31/2008#, #6/1/2008#, 0.09)", 98.45);
+        exact(
+            "TBillYield(#3/31/2008#, #6/1/2008#, 98.45)",
+            (1.55 / 98.45) * (360.0 / 62.0),
+        );
+        assert!((p - 98.45).abs() < 1e-9);
+        exact(
+            "TBillEq(#3/31/2008#, #6/1/2008#, 0.09)",
+            (365.0 * 0.09) / (360.0 - 0.09 * 62.0),
+        );
     }
 }

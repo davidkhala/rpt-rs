@@ -701,3 +701,74 @@ fn subreport_preserves_trailing_section_height_and_ignores_subreport_margins() {
         "Row2 lands below subreport's trailing ReportFooter (1420)"
     );
 }
+
+#[test]
+fn flowing_subreport_continuation_pages_preserve_parent_page_header_offset() {
+    let sr = subreport_rows("Sub", 12, 300); // 12 rows × 300 = 3600 twips
+    let mut sub_obj = ReportObject::default();
+    sub_obj.name = "SubObj".into();
+    sub_obj.bounds = Rect {
+        left: Twips(0),
+        top: Twips(0),
+        width: Twips(6000),
+        height: Twips(300),
+    };
+    let mut so = rpt_model::SubreportObject::default();
+    so.subreport_name = "Sub".into();
+    sub_obj.kind = ReportObjectKind::Subreport(so);
+
+    let mut main = Report::default();
+    main.print_options.content_width = Twips(12240);
+    main.print_options.content_height = Twips(1500);
+    main.report_definition.areas = vec![
+        area(
+            AreaSectionKind::PageHeader,
+            vec![section(
+                AreaSectionKind::PageHeader,
+                "PH",
+                300,
+                vec![text_object("Hdr", "PARENT_HDR", 0)],
+            )],
+        ),
+        area(
+            AreaSectionKind::Detail,
+            vec![section(
+                AreaSectionKind::Detail,
+                "MainDetail",
+                300,
+                vec![sub_obj],
+            )],
+        ),
+    ];
+    main.subreports = vec![sr];
+
+    let saved = saved_data(&[("t.x", FieldValueType::String)], &[&["M1"]]);
+    let ds = build_dataset(&SavedDataSource::new(&saved), &main.data_definition);
+    let formulas = rpt_data::compile_formulas(&main.data_definition);
+    let doc = layout(&main, &ds, &formulas);
+
+    assert!(
+        doc.pages.len() >= 2,
+        "expected flowing subreport to span multiple pages"
+    );
+    for (pi, page) in doc.pages.iter().enumerate() {
+        let sub_tops: Vec<i32> = page
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                DrawOp::Text(t) if t.text.starts_with('R') => Some(t.bounds.top.0),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !sub_tops.is_empty(),
+            "page {pi} should carry subreport rows"
+        );
+        for top in sub_tops {
+            assert!(
+                top >= 300,
+                "page {pi} subreport row at y={top} collided with 300-twip parent PageHeader"
+            );
+        }
+    }
+}

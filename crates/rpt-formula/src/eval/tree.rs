@@ -159,6 +159,11 @@ impl<'c> Evaluator<'c> {
                 .group_name(&gc.field)
                 .ok_or_else(|| group_name_needs_context(&gc.field));
         }
+        // `EvaluateAfter(@Other)` is a pure pass-scheduling directive; never evaluate its argument
+        // at runtime or it would re-run the target formula and double-fire side effects.
+        if name.eq_ignore_ascii_case("evaluateafter") {
+            return Ok(Value::Bool(true));
+        }
         // Lazy forms: only the selected branch is evaluated (`IIf(x=0, 0, y/x)` must not run
         // the division when x=0 — the engine is lazy here too).
         match LazyForm::from_name(name) {

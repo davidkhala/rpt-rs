@@ -171,6 +171,15 @@ pub(super) fn apply_index(b: Value, i: Value) -> Result<Value, EvalError> {
             .filter(|_| idx >= 1)
             .cloned()
             .ok_or_else(|| EvalError::BadArg(format!("subscript {idx} out of bounds"))),
+        Value::Str(s) => {
+            if idx < 1 {
+                return Err(EvalError::BadArg(format!("subscript {idx} out of bounds")));
+            }
+            s.chars()
+                .nth((idx - 1) as usize)
+                .map(|c| Value::Str(c.to_string()))
+                .ok_or_else(|| EvalError::BadArg(format!("subscript {idx} out of bounds")))
+        }
         v => Err(type_mismatch("subscript base", &v)),
     }
 }

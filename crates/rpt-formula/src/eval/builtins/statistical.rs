@@ -15,19 +15,27 @@ pub(super) enum StatisticalFn {
     Variance,
     PopulationStdDev,
     PopulationVariance,
+    Correlation,
+    Covariance,
 }
 
 /// Handle a statistical builtin (routed here from [`super::call`]).
 pub(super) fn call(b: StatisticalFn, name: &str, args: &[Value]) -> Result<Value, EvalError> {
     use StatisticalFn as B;
+    if matches!(b, B::Correlation | B::Covariance) {
+        return paired_stat(b == B::Correlation, name, args);
+    }
     let sample = matches!(b, B::StdDev | B::Variance);
     let variance = variance_of(name, args, sample)?;
     match variance {
         None => Ok(Value::Null),
-        Some(v) => Ok(Value::Number(match b {
-            B::StdDev | B::PopulationStdDev => v.sqrt(),
-            B::Variance | B::PopulationVariance => v,
-        })),
+        Some(v) => Ok(Value::Number(
+            if matches!(b, B::StdDev | B::PopulationStdDev) {
+                v.sqrt()
+            } else {
+                v
+            },
+        )),
     }
 }
 
@@ -49,6 +57,48 @@ fn variance_of(name: &str, args: &[Value], sample: bool) -> Result<Option<f64>, 
     let ss: f64 = vals.iter().map(|x| (x - mean) * (x - mean)).sum();
     let divisor = if sample { (n - 1) as f64 } else { n as f64 };
     Ok(Some(ss / divisor))
+}
+
+/// Paired array `Correlation` / sample `Covariance`, dropping pairs where either element is `Null`.
+fn paired_stat(is_corr: bool, name: &str, args: &[Value]) -> Result<Value, EvalError> {
+    let (xs, ys) = match args {
+        [Value::Array(a), Value::Array(b)] => (a, b),
+        _ => {
+            return Err(EvalError::Unsupported(format!(
+                "{name} over records (needs data context)"
+            )));
+        }
+    };
+    if xs.len() != ys.len() {
+        return Err(super::bad_arg(name, "arrays must have the same length"));
+    }
+    let mut pairs = Vec::with_capacity(xs.len());
+    for (vx, vy) in xs.iter().zip(ys.iter()) {
+        if vx.is_null() || vy.is_null() {
+            continue;
+        }
+        let x = vx.as_number().ok_or_else(|| super::mismatch(name, vx))?;
+        let y = vy.as_number().ok_or_else(|| super::mismatch(name, vy))?;
+        pairs.push((x, y));
+    }
+    let n = pairs.len();
+    if n < 2 {
+        return Ok(Value::Null);
+    }
+    let mx = pairs.iter().map(|(x, _)| x).sum::<f64>() / n as f64;
+    let my = pairs.iter().map(|(_, y)| y).sum::<f64>() / n as f64;
+    let cross: f64 = pairs.iter().map(|(x, y)| (x - mx) * (y - my)).sum();
+    if !is_corr {
+        return Ok(Value::Number(cross / (n as f64 - 1.0)));
+    }
+    let var_x: f64 = pairs.iter().map(|(x, _)| (x - mx).powi(2)).sum();
+    let var_y: f64 = pairs.iter().map(|(_, y)| (y - my).powi(2)).sum();
+    let denom = (var_x * var_y).sqrt();
+    if denom == 0.0 {
+        Ok(Value::Null)
+    } else {
+        Ok(Value::Number(cross / denom))
+    }
 }
 
 #[cfg(test)]
@@ -104,5 +154,33 @@ mod tests {
         );
         let (ast, _) = parse("StdDev({t.x})", Syntax::Crystal);
         assert!(matches!(eval(&ast, &ctx), Err(EvalError::Unsupported(_))));
+    }
+
+    #[test]
+    fn correlation_and_covariance_over_arrays() {
+        assert!((num("Covariance([1, 2, 3], [2, 4, 6])") - 2.0).abs() < 1e-9);
+        assert!((num("Correlation([1, 2, 3], [2, 4, 6])") - 1.0).abs() < 1e-9);
+        assert!((num("Correlation([1, 2, 3], [6, 4, 2])") + 1.0).abs() < 1e-9);
+        // Zero variance yields Null for Correlation, 0 for Covariance.
+        assert_eq!(run("Correlation([5, 5, 5], [1, 2, 3])"), Ok(Value::Null));
+        assert!((num("Covariance([5, 5, 5], [1, 2, 3])") - 0.0).abs() < 1e-9);
+        // Null-pair dropping leaves [1, 2, 3] paired with [2, 4, 6].
+        let ctx = crate::eval::MapContext::default().with_field(
+            crate::token::RefKind::Field,
+            "t.n",
+            Value::Null,
+        );
+        let (ast, _) = parse(
+            "Correlation([1, {t.n}, 2, 3], [2, 99, 4, 6])",
+            Syntax::Crystal,
+        );
+        assert!(matches!(eval(&ast, &ctx), Ok(Value::Number(n)) if (n - 1.0).abs() < 1e-9));
+        // Mismatched lengths -> BadArg; scalar record-set -> Unsupported.
+        assert!(matches!(
+            run("Correlation([1, 2], [1])"),
+            Err(EvalError::BadArg(_))
+        ));
+        let (ast2, _) = parse("Correlation({t.n}, {t.n})", Syntax::Crystal);
+        assert!(matches!(eval(&ast2, &ctx), Err(EvalError::Unsupported(_))));
     }
 }

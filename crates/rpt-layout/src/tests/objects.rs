@@ -615,6 +615,223 @@ fn picture_drawn_into_its_object_box() {
 }
 
 #[test]
+fn extended_object_conditional_formulas_override_display_font_and_alignment() {
+    let mut o = ReportObject::default();
+    o.name = "DynField".into();
+    o.bounds = Rect {
+        left: Twips(0),
+        top: Twips(0),
+        width: Twips(3000),
+        height: Twips(300),
+    };
+    o.format.condition_formulas = vec![
+        ("Display_String".into(), r#""OVERRIDDEN""#.into()),
+        ("Horizontal_Alignment".into(), "3".into()), // RightAlign
+    ];
+    o.kind = ReportObjectKind::Field(Box::new(FieldObject {
+        data_source: "{t.n}".into(),
+        ref_kind: FieldRefKind::DatabaseField,
+        font_color: rpt_model::FontColor {
+            font: rpt_model::Font {
+                name: "Arial".into(),
+                size_pt: 9.0,
+                weight: 400,
+                ..Default::default()
+            },
+            condition_formulas: vec![
+                ("Font_Name".into(), r#""Georgia""#.into()),
+                ("Font_Size".into(), "14".into()),
+                ("Font_Style".into(), "3".into()), // Bold + Italic
+            ],
+            ..Default::default()
+        },
+        ..Default::default()
+    }));
+
+    let mut report = tiny_report(15840);
+    report.report_definition.areas[1].sections[0].objects = vec![o];
+    let doc = rendered(&report, &numeric_rows(1));
+    let run = doc.pages[0]
+        .ops
+        .iter()
+        .find_map(|op| match op {
+            DrawOp::Text(t) if t.text == "OVERRIDDEN" => Some(t),
+            _ => None,
+        })
+        .expect("Display_String override run");
+    assert_eq!(run.font.family, "Georgia");
+    assert!((run.font.size_pt - 14.0).abs() < 0.01);
+    assert!(run.font.bold && run.font.italic);
+    assert_eq!(run.align, rpt_pages::TextAlign::Right);
+}
+
+#[test]
+fn conditional_enable_can_grow_grows_band_height() {
+    let mut o = ReportObject::default();
+    o.name = "GrowField".into();
+    o.bounds = Rect {
+        left: Twips(0),
+        top: Twips(0),
+        width: Twips(1200),
+        height: Twips(240),
+    };
+    o.format.can_grow = false;
+    o.format.condition_formulas = vec![("Enable_Can_Grow".into(), "true".into())];
+    o.kind = ReportObjectKind::Text(rpt_model::TextObject {
+        display:
+            "This long sentence should wrap across multiple lines when Enable_Can_Grow is true"
+                .into(),
+        font_color: rpt_model::FontColor {
+            font: rpt_model::Font {
+                name: "Arial".into(),
+                size_pt: 10.0,
+                weight: 400,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+
+    let mut report = tiny_report(15840);
+    let mut second = ReportObject::default();
+    second.name = "Follower".into();
+    second.bounds = Rect {
+        left: Twips(0),
+        top: Twips(0),
+        width: Twips(2000),
+        height: Twips(240),
+    };
+    second.kind = ReportObjectKind::Text(rpt_model::TextObject {
+        display: "AFTER".into(),
+        ..Default::default()
+    });
+    report.report_definition.areas[1].sections = vec![
+        section(AreaSectionKind::Detail, "Detail1", 300, vec![o]),
+        section(AreaSectionKind::Detail, "Detail2", 300, vec![second]),
+    ];
+
+    let doc = rendered(&report, &numeric_rows(1));
+    let wrapped_count = doc.pages[0]
+        .ops
+        .iter()
+        .filter(|op| matches!(op, DrawOp::Text(t) if t.text != "AFTER"))
+        .count();
+    assert!(
+        wrapped_count > 1,
+        "expected wrapped lines, got {wrapped_count}"
+    );
+    let follower_y = doc.pages[0]
+        .ops
+        .iter()
+        .find_map(|op| match op {
+            DrawOp::Text(t) if t.text == "AFTER" => Some(t.bounds.top.0),
+            _ => None,
+        })
+        .expect("follower text");
+    // Detail1 starts at y=300 (below the 300-twip PageHeader) with base height 300, so without
+    // band growth Detail2's AFTER would sit at y=600.
+    assert!(
+        follower_y > 600,
+        "expected Detail1 to grow beyond 300 twips, follower_y={follower_y}"
+    );
+}
+
+#[test]
+fn html_and_rtf_text_interpretation_render_styled_paragraphs() {
+    let make_field = |name: &str, col: &str, tf: rpt_model::TextFormat| {
+        let mut o = ReportObject::default();
+        o.name = name.into();
+        o.bounds = Rect {
+            left: Twips(0),
+            top: Twips(0),
+            width: Twips(5000),
+            height: Twips(300),
+        };
+        o.format.can_grow = true;
+        o.kind = ReportObjectKind::Field(Box::new(FieldObject {
+            data_source: format!("{{{col}}}"),
+            ref_kind: FieldRefKind::DatabaseField,
+            font_color: rpt_model::FontColor {
+                font: rpt_model::Font {
+                    name: "Arial".into(),
+                    size_pt: 10.0,
+                    weight: 400,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            format: Some(rpt_model::FieldFormat {
+                string: rpt_model::StringFieldFormat {
+                    text_format: tf,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        }));
+        o
+    };
+
+    let mut report = tiny_report(15840);
+    report.report_definition.areas[1].sections[0].objects = vec![
+        make_field("HtmlField", "t.html", rpt_model::TextFormat::HTMLText),
+        make_field("RtfField", "t.rtf", rpt_model::TextFormat::RTFText),
+    ];
+    let saved = rpt_model::SavedData {
+        columns: vec![
+            rpt_model::SavedColumn {
+                name: "t.html".into(),
+                value_type: FieldValueType::String,
+            },
+            rpt_model::SavedColumn {
+                name: "t.rtf".into(),
+                value_type: FieldValueType::String,
+            },
+        ],
+        rows: vec![vec![
+            Some(r#"<p align="center"><b>Bold &amp; Clean</b></p><p>Line 2</p>"#.into()),
+            Some(r#"{\rtf1\ansi\qc\i\fs24 Italic RTF\par\pard\ql Second}"#.into()),
+        ]],
+        ..Default::default()
+    };
+    let doc = rendered(&report, &saved);
+    let runs: Vec<(&str, bool, bool, f32, rpt_pages::TextAlign)> = doc.pages[0]
+        .ops
+        .iter()
+        .filter_map(|op| match op {
+            DrawOp::Text(t) => Some((
+                t.text.as_str(),
+                t.font.bold,
+                t.font.italic,
+                t.font.size_pt,
+                t.align,
+            )),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        runs.iter()
+            .any(|&(s, b, _, _, a)| s == "Bold & Clean" && b && a == rpt_pages::TextAlign::Center),
+        "HTML centered bold run missing: {runs:?}"
+    );
+    assert!(
+        runs.iter().any(|&(s, _, _, _, _)| s == "Line 2"),
+        "HTML second paragraph missing: {runs:?}"
+    );
+    assert!(
+        runs.iter().any(|&(s, _, it, sz, a)| {
+            s == "Italic RTF" && it && (sz - 12.0).abs() < 0.01 && a == rpt_pages::TextAlign::Center
+        }),
+        "RTF centered italic 12pt run missing: {runs:?}"
+    );
+    assert!(
+        runs.iter().any(|&(s, _, _, _, _)| s == "Second"),
+        "RTF second paragraph missing: {runs:?}"
+    );
+}
+
+#[test]
 fn group_footers_pair_to_header_levels_by_name_not_position() {
     // Header levels (outermost first): region → level 0, order_date → level 1.
     let header_keys = ["nameHeader".to_string(), "orderdateHeader".to_string()]
@@ -886,5 +1103,142 @@ fn can_grow_hyperlink_text_and_subreport_links_use_expected_bounds() {
         link.bounds.height.0 > 200,
         "can-grow wrapped lines expand clickable height: {:?}",
         link.bounds
+    );
+}
+
+#[test]
+fn convert_null_field_to_default_applies_in_conditional_formulas() {
+    let mut amt = rpt_model::FieldDef::default();
+    amt.name = "t.n".into();
+    amt.value_type = FieldValueType::Number;
+
+    let mut o = ReportObject::default();
+    o.name = "NullCond".into();
+    o.bounds = Rect {
+        left: Twips(0),
+        top: Twips(0),
+        width: Twips(2000),
+        height: Twips(240),
+    };
+    o.format.condition_formulas = vec![(
+        "Display_String".into(),
+        r#"If {t.n} = 0 Then "ZERO" Else "OTHER""#.into(),
+    )];
+    o.kind = ReportObjectKind::Text(rpt_model::TextObject {
+        text: "FALLBACK".into(),
+        ..Default::default()
+    });
+
+    let mut report = tiny_report(15840);
+    report.data_definition.field_definitions = vec![amt];
+    report.report_definition.areas[1].sections[0].objects = vec![o];
+
+    let saved = saved_data(&[("t.n", FieldValueType::Number)], &[&[""]]);
+    let ds = build_dataset(&SavedDataSource::new(&saved), &report.data_definition);
+
+    // Without convert_null_fields, `{t.n} = 0` yields Bool(false), so `Display_String` takes the Else branch ("OTHER").
+    let off_formulas = rpt_data::compile_formulas(&report.data_definition);
+    let doc_off = layout(&report, &ds, &off_formulas);
+    assert!(doc_off.pages[0]
+        .ops
+        .iter()
+        .any(|op| matches!(op, DrawOp::Text(t) if t.text == "OTHER")));
+
+    // With convert_null_fields = true, `{t.n}` defaults to 0, so `Display_String` yields "ZERO".
+    let on_formulas =
+        rpt_data::compile_formulas(&report.data_definition).with_convert_null_fields(true);
+    let doc_on = layout(&report, &ds, &on_formulas);
+    assert!(doc_on.pages[0]
+        .ops
+        .iter()
+        .any(|op| matches!(op, DrawOp::Text(t) if t.text == "ZERO")));
+}
+
+#[test]
+fn suppress_if_duplicated_suppresses_consecutive_detail_repeats_until_group_or_page_break() {
+    use rpt_model::{FieldFormat, Group, SortDirection};
+
+    let mut f = FieldObject::default();
+    f.data_source = "{t.cat}".into();
+    f.ref_kind = FieldRefKind::DatabaseField;
+    f.value_type = FieldValueType::String;
+    let mut ff = FieldFormat::default();
+    ff.common.suppress_if_duplicated = true;
+    f.format = Some(ff);
+
+    let mut cat_obj = ReportObject::default();
+    cat_obj.name = "CatField".into();
+    cat_obj.bounds = Rect {
+        left: Twips(0),
+        top: Twips(0),
+        width: Twips(2000),
+        height: Twips(240),
+    };
+    cat_obj.kind = ReportObjectKind::Field(Box::new(f));
+
+    let item_obj = db_field_object("ItemField", "t.item", 2200);
+
+    let mut report = Report::default();
+    report.print_options.content_width = Twips(12240);
+    // Body height 900 fits 3 detail bands (300 each): 4th row lands on page 2.
+    report.print_options.content_height = Twips(900);
+    report.data_definition.groups = vec![Group {
+        condition_field: "t.grp".into(),
+        sort: rpt_model::Sort {
+            direction: SortDirection::AscendingOrder,
+            ..Default::default()
+        },
+        ..Default::default()
+    }];
+    report.report_definition.areas = vec![
+        area(
+            AreaSectionKind::GroupHeader,
+            vec![section(AreaSectionKind::GroupHeader, "GH", 0, vec![])],
+        ),
+        area(
+            AreaSectionKind::Detail,
+            vec![section(
+                AreaSectionKind::Detail,
+                "Details",
+                300,
+                vec![cat_obj, item_obj],
+            )],
+        ),
+    ];
+
+    let saved = saved_data(
+        &[
+            ("t.grp", FieldValueType::String),
+            ("t.cat", FieldValueType::String),
+            ("t.item", FieldValueType::String),
+        ],
+        &[
+            &["G1", "Fruit", "Apple"],
+            &["G1", "Fruit", "Banana"], // duplicate on same page & group -> suppressed
+            &["G1", "Veg", "Carrot"],
+            &["G1", "Veg", "Daikon"],   // page break -> re-emitted on page 2
+            &["G2", "Veg", "Eggplant"], // group boundary -> re-emitted in G2
+            &["G2", "Veg", "Fennel"],   // duplicate in G2 -> suppressed
+        ],
+    );
+    let doc = rendered(&report, &saved);
+
+    let texts_on = |p: usize| -> Vec<String> {
+        doc.pages[p]
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                DrawOp::Text(t) => Some(t.text.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(
+        texts_on(0),
+        vec!["Fruit", "Apple", "Banana", "Veg", "Carrot"]
+    );
+    assert_eq!(
+        texts_on(1),
+        vec!["Veg", "Daikon", "Veg", "Eggplant", "Fennel"]
     );
 }

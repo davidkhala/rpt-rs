@@ -817,6 +817,48 @@ fn without_keep_group_together_a_group_splits_across_the_page_break() {
 }
 
 #[test]
+fn oversized_keep_group_together_starts_on_fresh_page_without_blank_page() {
+    let (mut report, _) = keep_together_report(1200, true);
+    report.report_definition.areas.insert(
+        0,
+        area(
+            AreaSectionKind::PageHeader,
+            vec![section(
+                AreaSectionKind::PageHeader,
+                "PH",
+                300,
+                vec![text_object("Hdr", "PH", 0)],
+            )],
+        ),
+    );
+    // Group A = 1 row (header 300 + detail 300 = 600); Group B = 4 rows (header 300 + 1200 = 1500 > 1200).
+    let saved = saved_data(
+        &[
+            ("t.region", FieldValueType::String),
+            ("t.x", FieldValueType::Number),
+        ],
+        &[
+            &["A", "1"],
+            &["B", "2"],
+            &["B", "3"],
+            &["B", "4"],
+            &["B", "5"],
+        ],
+    );
+    let doc = rendered(&report, &saved);
+    assert_eq!(
+        page_text_tops(&doc.pages[0], "GH").len(),
+        1,
+        "oversized group B should start on page 2 rather than below group A on page 1"
+    );
+    assert_eq!(
+        page_text_tops(&doc.pages[1], "GH"),
+        vec![300],
+        "group B starts immediately below the PageHeader on page 2 (no blank page)"
+    );
+}
+
+#[test]
 fn print_at_bottom_of_page_pins_a_footer_to_the_body_bottom() {
     // A report footer with PrintAtBottomOfPage is pinned against the bottom of the body (above where a
     // page footer would sit), not printed directly under the last detail.

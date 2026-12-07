@@ -36,10 +36,9 @@ impl SqliteSource {
     /// The full driver constructor, shared with the Postgres path: `sql_exprs` are the report's SQL
     /// Expression fields (`(name, text)`), each selected as `(<text>) AS "<name>"` so a `{%name}`
     /// reference resolves against the fetched column; `selection`/`params` are the record-selection
-    /// push-down (the SQLite dialect emits no `WHERE`, so it fetches the full table and the pipeline
-    /// applies the formula per row — the result set is identical either way); and `comment`, when
-    /// set, is prepended as a `/* … */` tracking comment for the DB's query logs. Errors on
-    /// open/query failure or a report with no table.
+    /// push-down (translatable conjuncts are pushed into SQLite `WHERE`, and any remainder is applied
+    /// locally by the pipeline); and `comment`, when set, is prepended as a `/* … */` tracking comment
+    /// for the DB's query logs. Errors on open/query failure or a report with no table.
     ///
     /// # Errors
     ///
@@ -357,6 +356,54 @@ mod tests {
         assert!(q.sql.starts_with("/* rpt-rs"), "{}", q.sql);
         let src = SqliteSource::run_query(&conn, &q).unwrap();
         assert_eq!(src.rows().len(), 1);
+    }
+
+    #[test]
+    fn pushes_where_selection_with_numeric_string_date_and_boolean_predicates() {
+        let conn = open("sqlite::memory:").unwrap();
+        conn.execute_batch(
+            "CREATE TABLE orders(id INTEGER, region TEXT, order_date TEXT, active INTEGER);
+             INSERT INTO orders VALUES
+               (1, 'West', '2024-01-15', 1),
+               (2, 'East', '2024-02-01', 1),
+               (3, 'West', '2024-02-10', 0),
+               (4, 'West', '2024-03-05', 1);",
+        )
+        .unwrap();
+        let mut t = Table {
+            name: "orders".into(),
+            alias: "orders".into(),
+            ..Default::default()
+        };
+        for (n, vt) in [
+            ("id", FieldValueType::Number),
+            ("region", FieldValueType::String),
+            ("order_date", FieldValueType::Date),
+            ("active", FieldValueType::Boolean),
+        ] {
+            t.data_fields.push(DbFieldDef {
+                name: n.into(),
+                value_type: vt,
+                ..Default::default()
+            });
+        }
+        let db = Database {
+            tables: vec![t],
+            ..Default::default()
+        };
+        let q = build_query_full(
+            &db,
+            &[],
+            Some("{orders.id} > 1 and {orders.region} = 'West' and {orders.order_date} >= #2024-02-01# and {orders.active} = true"),
+            &[],
+            Dialect::Sqlite,
+        )
+        .unwrap();
+        assert!(q.sql.contains("WHERE"), "{}", q.sql);
+        assert!(q.not_pushed.is_empty(), "{:?}", q.not_pushed);
+        let rows = SqliteSource::run_query(&conn, &q).unwrap().rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get("orders.id"), Some(&Value::Number(4.0)));
     }
 
     #[test]

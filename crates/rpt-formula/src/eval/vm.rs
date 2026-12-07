@@ -63,6 +63,8 @@ enum Op {
     GroupName(String),
     /// Pop rhs, lhs; push `apply_binary`.
     Bin(u8),
+    /// Pop top of stack, verify it is numeric (`as_number`), and push `Value::Number`.
+    ExpectNumber(&'static str),
     /// Pop operand; push `apply_unary`.
     Un(u8),
     /// Pop index, base; push `apply_index`.
@@ -319,6 +321,13 @@ impl Compiler {
             self.emit(Op::GroupName(gc.field));
             return;
         }
+        // `EvaluateAfter(@Other)` is a pure pass-scheduling directive; never evaluate its argument
+        // at runtime or it would re-run the target formula and double-fire side effects.
+        if name.eq_ignore_ascii_case("evaluateafter") {
+            self.cur_span = span;
+            self.emit(Op::Push(Value::Bool(true)));
+            return;
+        }
         // Lazy forms compiled to jumps (only the selected branch runs). A lazy name with an
         // unexpected arity (IIf not-3, Choose empty) falls through to the eager path, matching the
         // tree-walker.
@@ -492,10 +501,10 @@ impl Compiler {
         let up_var = format!("#for_up_{id}");
 
         let enter = self.emit(Op::LoopEnter(0));
-        self.store_expr(from, &v);
-        self.store_expr(to, &to_var);
+        self.store_checked_number(from, &v, "For start");
+        self.store_checked_number(to, &to_var, "For limit");
         match step {
-            Some(s) => self.store_expr(s, &step_var),
+            Some(s) => self.store_checked_number(s, &step_var, "For step"),
             None => {
                 self.emit(Op::Push(Value::Number(1.0)));
                 self.emit(Op::StoreVar(step_var.clone()));
@@ -542,10 +551,11 @@ impl Compiler {
         self.emit(Op::Push(Value::Null));
     }
 
-    /// Emit `<expr>; StoreVar name; Pop` — evaluate `expr` and stash it in `name` with no net stack
-    /// effect.
-    fn store_expr(&mut self, expr: &Node, name: &str) {
+    /// Emit `<expr>; ExpectNumber label; StoreVar name; Pop` — evaluate `expr`, validate numeric,
+    /// and stash it in `name` with no net stack effect.
+    fn store_checked_number(&mut self, expr: &Node, name: &str, label: &'static str) {
         self.node(expr);
+        self.emit(Op::ExpectNumber(label));
         self.emit(Op::StoreVar(name.to_string()));
         self.emit(Op::Pop);
     }
@@ -791,6 +801,11 @@ fn exec_op(
             let l = stack.pop().ok_or_else(underflow)?;
             stack.push(apply_binary(*code, l, r)?);
         }
+        Op::ExpectNumber(label) => {
+            let v = stack.pop().ok_or_else(underflow)?;
+            let n = v.as_number().ok_or_else(|| type_mismatch(label, &v))?;
+            stack.push(Value::Number(n));
+        }
         Op::Un(code) => {
             let v = stack.pop().ok_or_else(underflow)?;
             stack.push(apply_unary(*code, v)?);
@@ -894,4 +909,89 @@ fn exec_op(
         Op::Fail(msg) => return Err(EvalError::Unsupported(msg.clone())),
     }
     Ok(next)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::eval::{EmptyContext, Evaluator, MapContext};
+    use crate::token::RefKind;
+    use crate::{parse, Syntax};
+
+    fn eval_both(
+        src: &str,
+        ctx: &dyn EvalContext,
+    ) -> (Result<Value, EvalError>, Result<Value, EvalError>) {
+        let (ast, diags) = parse(src, Syntax::Crystal);
+        assert!(diags.is_empty(), "parse diagnostics for `{src}`: {diags:?}");
+        let vm_res = run(&compile(&ast), ctx);
+        let tree_res = Evaluator::new(ctx).eval(&ast);
+        (vm_res, tree_res)
+    }
+
+    #[test]
+    fn string_subscripting_is_one_based_and_unicode_safe() {
+        for (expr, want) in [
+            (r#""hello"[1]"#, Ok(Value::Str("h".into()))),
+            (r#""café"[4]"#, Ok(Value::Str("é".into()))),
+            (r#""hello"[5]"#, Ok(Value::Str("o".into()))),
+        ] {
+            let (vm_res, tree_res) = eval_both(expr, &EmptyContext);
+            assert_eq!(vm_res, want, "vm {expr}");
+            assert_eq!(tree_res, want, "tree {expr}");
+        }
+
+        for expr in [r#""hello"[0]"#, r#""hello"[-1]"#, r#""hello"[6]"#] {
+            let (vm_res, tree_res) = eval_both(expr, &EmptyContext);
+            assert!(
+                matches!(vm_res, Err(EvalError::BadArg(_))),
+                "vm {expr}: {vm_res:?}"
+            );
+            assert_eq!(vm_res, tree_res, "parity {expr}");
+        }
+
+        let ctx = MapContext::default().with_field(RefKind::Field, "t.s", Value::Null);
+        let (vm_res, tree_res) = eval_both("{t.s}[1]", &ctx);
+        assert_eq!(vm_res, Ok(Value::Null));
+        assert_eq!(tree_res, Ok(Value::Null));
+    }
+
+    #[test]
+    fn vm_for_loop_numeric_bounds_match_tree_walker() {
+        let cases = [
+            // Ascending, descending, zero-iteration, Currency bounds
+            "Local NumberVar s := 0; Local NumberVar i; For i := 1 To 4 Do s := s + i; s",
+            "Local NumberVar s := 0; Local NumberVar i; For i := 5 To 1 Step -2 Do s := s + i; s",
+            "Local NumberVar s := 0; Local NumberVar i; For i := 5 To 1 Do s := s + i; s",
+            "Local NumberVar s := 0; Local NumberVar i; For i := CCur(1) To CCur(3) Step CCur(1) Do s := s + i; s",
+            // Non-numeric / Null bounds must error with identical TypeMismatch labels
+            r#"Local NumberVar i; For i := "a" To 3 Do 1"#,
+            r#"Local NumberVar i; For i := 1 To "b" Do 1"#,
+            r#"Local NumberVar i; For i := 1 To 3 Step "c" Do 1"#,
+            "Local NumberVar i; For i := 1 To Length({t.s}) Do 1",
+        ];
+        let ctx = MapContext::default().with_field(RefKind::Field, "t.s", Value::Null);
+        for src in cases {
+            let (vm_res, tree_res) = eval_both(src, &ctx);
+            assert_eq!(vm_res, tree_res, "VM vs tree mismatch for `{src}`");
+        }
+        // Check exact labels on invalid bounds
+        assert!(matches!(
+            eval_both(r#"Local NumberVar i; For i := "a" To 3 Do 1"#, &ctx).0,
+            Err(EvalError::TypeMismatch { what, .. }) if what == "For start"
+        ));
+        assert!(matches!(
+            eval_both(r#"Local NumberVar i; For i := 1 To "b" Do 1"#, &ctx).0,
+            Err(EvalError::TypeMismatch { what, .. }) if what == "For limit"
+        ));
+        assert!(matches!(
+            eval_both(r#"Local NumberVar i; For i := 1 To 3 Step "c" Do 1"#, &ctx).0,
+            Err(EvalError::TypeMismatch { what, .. }) if what == "For step"
+        ));
+        // Evaluation order: `from` fails before `to` if both are invalid
+        assert!(matches!(
+            eval_both(r#"Local NumberVar i; For i := "a" To "b" Do 1"#, &ctx).0,
+            Err(EvalError::TypeMismatch { what, .. }) if what == "For start"
+        ));
+    }
 }

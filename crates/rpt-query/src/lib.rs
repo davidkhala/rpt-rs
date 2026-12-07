@@ -334,27 +334,16 @@ pub fn build_query_full(
         });
     }
 
-    // The push-down predicate SQL is Postgres-flavoured; other dialects fetch the full table and let
-    // the pipeline apply the selection formula per row (identical result set, just more rows fetched).
+    // Push down the translatable subset of the record-selection formula for the target dialect.
     // A predicate that cannot be translated is applied locally after the fetch — correct, but it means
     // the query returns more rows than the report shows. Carried on the result so a caller can say so
     // without the user having to re-run under `-v`.
     let mut not_pushed: Vec<String> = Vec::new();
-    let where_sql: Option<String> = if matches!(dialect, Dialect::Postgres | Dialect::MsSql) {
-        selection.and_then(|formula| {
-            let pushed = push_down_selection_for(formula, &columns, params, dialect);
-            not_pushed = pushed.not_pushed.clone();
-            pushed.where_sql
-        })
-    } else {
-        // Only the Postgres and SQL Server paths translate predicates, so on any other dialect the whole
-        // selection is applied locally.
-        not_pushed = selection
-            .filter(|f| !f.trim().is_empty())
-            .map(|f| vec![f.to_string()])
-            .unwrap_or_default();
-        None
-    };
+    let where_sql: Option<String> = selection.and_then(|formula| {
+        let pushed = push_down_selection_for(formula, &columns, params, dialect);
+        not_pushed = pushed.not_pushed.clone();
+        pushed.where_sql
+    });
 
     // Dual-path rendering. A report table's `command_text` is the report author's raw
     // SQL command; it is passed to the database verbatim as `(<command_text>) AS "alias"` and must

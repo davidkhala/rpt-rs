@@ -955,6 +955,7 @@ fn run(cli: &Cli, log: &Log) -> Result<(), RenderError> {
             params: Some(&parameters),
             sink: Some(&data_sink),
             datetime: Some(as_of),
+            convert_null_fields: report.report_options.convert_null_field_to_default,
             ..Default::default()
         },
     );

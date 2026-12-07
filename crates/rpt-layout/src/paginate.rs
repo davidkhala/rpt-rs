@@ -9,9 +9,11 @@ use crate::{
 };
 use rpt_data::{DataContext, GroupInstance, Row};
 use rpt_model::{
-    LineSpacing, Paragraph, ReadingOrder, ReportObject, ReportObjectKind, Section, Twips,
+    Alignment, LineSpacing, Paragraph, ReadingOrder, ReportObject, ReportObjectKind, Section,
+    TextFormat, Twips,
 };
 use rpt_pages::{FontSpec, ObjectKind, Page, PageCheckpoint, TextAlign, TextLayout};
+use std::borrow::Cow;
 use std::rc::Rc;
 
 /// Wrap `text` to `avail` twips, but break the **first** line at `avail - first` twips — a
@@ -144,60 +146,112 @@ impl<'a> Formatter<'a> {
         state: &ResolveState,
         allow_grow: bool,
     ) -> Option<TextPlan> {
-        use crate::resolve::{cond, cond_color, field_text_marked, text_display};
+        use crate::resolve::{
+            cond, cond_alignment, cond_bool, cond_color, cond_font_style, cond_number, cond_string,
+            field_text_marked, text_display,
+        };
+        let apply_cond_font = |f: &mut FontSpec, conds: &[(String, String)]| {
+            if let Some(name) = cond_string(conds, cond::FONT_NAME, ctx).filter(|s| !s.is_empty()) {
+                f.family = name;
+            }
+            if let Some(sz) = cond_number(conds, cond::FONT_SIZE, ctx).filter(|&n| n > 0.0) {
+                f.size_pt = sz as f32;
+            }
+            if let Some((bold, italic)) = cond_font_style(conds, cond::FONT_STYLE, ctx) {
+                f.bold = bold;
+                f.italic = italic;
+            }
+        };
         // Set by the `Field` arm below when the field prints one currency symbol per page; the plan
         // carries it so the emit path can record a fixup without resolving the value again.
         let mut currency = None;
+        let mut is_rich_text = false;
+        let display_override =
+            cond_string(&obj.format.condition_formulas, cond::DISPLAY_STRING, ctx);
         // `reading_order` (Text/FieldHeading only) sets the paragraph's base direction; `paragraphs`
-        // carries per-paragraph indentation for a text object (fields/headings have none).
+        // carries per-paragraph indentation/font/alignment for a text object or rich-text field.
         let (raw, font, color, kind, reading_order, paragraphs): (
             _,
             _,
             _,
             _,
             _,
-            Option<&[Paragraph]>,
+            Option<Cow<'_, [Paragraph]>>,
         ) = match &obj.kind {
-            ReportObjectKind::Field(f) => (
-                {
-                    let (text, mark) = field_text_marked(
-                        self.report,
-                        f,
-                        ctx,
-                        state,
-                        &self.locale,
-                        &self.diagnostics,
-                    );
-                    currency = mark;
-                    text
-                },
-                font_of(&f.font_color.font),
-                cond_color(&f.font_color.condition_formulas, cond::FONT_COLOR, ctx)
-                    .unwrap_or(f.font_color.color),
-                ObjectKind::Field,
-                ReadingOrder::LeftToRight,
-                None,
-            ),
-            ReportObjectKind::Text(t) => (
-                text_display(self.report, t, ctx, state, &self.locale, &self.diagnostics),
-                font_of(&t.font_color.font),
-                cond_color(&t.font_color.condition_formulas, cond::FONT_COLOR, ctx)
-                    .unwrap_or(t.font_color.color),
-                ObjectKind::Text,
-                t.reading_order,
-                Some(&t.paragraphs),
-            ),
+            ReportObjectKind::Field(f) => {
+                let (text, mark) = if let Some(s) = display_override {
+                    (s, None)
+                } else {
+                    field_text_marked(self.report, f, ctx, state, &self.locale, &self.diagnostics)
+                };
+                currency = mark;
+                let mut fspec = font_of(&f.font_color.font);
+                apply_cond_font(&mut fspec, &f.font_color.condition_formulas);
+                let text_fmt = f.format.as_ref().map(|ff| ff.string.text_format);
+                let (plain, rich_paras): (String, Option<Cow<'_, [Paragraph]>>) = match text_fmt {
+                    Some(TextFormat::HTMLText) | Some(TextFormat::RTFText) => {
+                        let mut eff_fc = f.font_color.clone();
+                        eff_fc.font.name = fspec.family.clone();
+                        eff_fc.font.size_pt = fspec.size_pt;
+                        eff_fc.font.bold = fspec.bold;
+                        eff_fc.font.italic = fspec.italic;
+                        eff_fc.font.weight = if fspec.bold { 700 } else { 400 };
+                        is_rich_text = true;
+                        let (p, ps) = if text_fmt == Some(TextFormat::HTMLText) {
+                            crate::rich_text::parse_html(&text, &eff_fc)
+                        } else {
+                            crate::rich_text::parse_rtf(&text, &eff_fc)
+                        };
+                        (p, Some(Cow::Owned(ps)))
+                    }
+                    _ => (text, None),
+                };
+                (
+                    plain,
+                    fspec,
+                    cond_color(&f.font_color.condition_formulas, cond::FONT_COLOR, ctx)
+                        .unwrap_or(f.font_color.color),
+                    ObjectKind::Field,
+                    ReadingOrder::LeftToRight,
+                    rich_paras,
+                )
+            }
+            ReportObjectKind::Text(t) => {
+                let mut fspec = font_of(&t.font_color.font);
+                apply_cond_font(&mut fspec, &t.font_color.condition_formulas);
+                let (text, paras) = if let Some(s) = display_override {
+                    (s, None)
+                } else {
+                    (
+                        text_display(self.report, t, ctx, state, &self.locale, &self.diagnostics),
+                        Some(Cow::Borrowed(t.paragraphs.as_slice())),
+                    )
+                };
+                (
+                    text,
+                    fspec,
+                    cond_color(&t.font_color.condition_formulas, cond::FONT_COLOR, ctx)
+                        .unwrap_or(t.font_color.color),
+                    ObjectKind::Text,
+                    t.reading_order,
+                    paras,
+                )
+            }
             // A field heading is a static column-label text object: its literal is stored (needing
             // no row), drawn with its own font/color, so it resolves like a text object.
-            ReportObjectKind::FieldHeading(h) => (
-                h.text.clone(),
-                font_of(&h.font_color.font),
-                cond_color(&h.font_color.condition_formulas, cond::FONT_COLOR, ctx)
-                    .unwrap_or(h.font_color.color),
-                ObjectKind::Text,
-                h.reading_order,
-                None,
-            ),
+            ReportObjectKind::FieldHeading(h) => {
+                let mut fspec = font_of(&h.font_color.font);
+                apply_cond_font(&mut fspec, &h.font_color.condition_formulas);
+                (
+                    display_override.unwrap_or_else(|| h.text.clone()),
+                    fspec,
+                    cond_color(&h.font_color.condition_formulas, cond::FONT_COLOR, ctx)
+                        .unwrap_or(h.font_color.color),
+                    ObjectKind::Text,
+                    h.reading_order,
+                    None,
+                )
+            }
             _ => return None,
         };
         // A requested family that can't render some char (e.g. a symbol like ⚠ in an Arial run) is
@@ -230,7 +284,15 @@ impl<'a> Formatter<'a> {
                 );
             }
         }
-        let align = crate::resolved_align(self.report, obj, reading_order);
+        let align = cond_alignment(
+            &obj.format.condition_formulas,
+            cond::HORIZONTAL_ALIGNMENT,
+            ctx,
+        )
+        .map(crate::align_of)
+        .unwrap_or_else(|| crate::resolved_align(self.report, obj, reading_order));
+        let can_grow = cond_bool(&obj.format.condition_formulas, cond::ENABLE_CAN_GROW, ctx)
+            .unwrap_or(obj.format.can_grow);
         // Explicit line breaks (a multi-line label like "Numeric\nCode") always split into separate
         // runs so every backend renders them as lines. Can-grow additionally word-wraps each line.
         // Each `\n`-segment is one paragraph, aligned by position with `paragraphs` to pick up its
@@ -250,7 +312,7 @@ impl<'a> Formatter<'a> {
         };
         let mut lines: Vec<LayoutLine> = Vec::new();
         for (i, seg) in raw.split('\n').enumerate() {
-            let para = paragraphs.and_then(|ps| ps.get(i));
+            let para = paragraphs.as_deref().and_then(|ps| ps.get(i));
             let indent = para.map(|p| p.indent).unwrap_or_default();
             let (left, right, first) = (
                 indent.left_indent.0,
@@ -280,12 +342,20 @@ impl<'a> Formatter<'a> {
                 spaced = crate::text::SpacedLayout::new(self.text_layout, spacing);
                 &spaced
             };
-            let wrapped: Vec<String> = if obj.format.can_grow && allow_grow {
+            let wrapped: Vec<String> = if can_grow && allow_grow {
                 // The first-line indent narrows where the first line breaks, not just where it sits:
                 // the first line wraps at `avail - first`, the rest at the paragraph's full `avail`.
                 wrap_first_line_indent(wrap_layout, seg, avail as f64, first as f64, &para_font)
             } else {
                 vec![seg.to_string()]
+            };
+            let para_align = if is_rich_text {
+                match para.map(|p| p.horizontal_alignment) {
+                    Some(a) if !matches!(a, Alignment::DefaultAlign) => crate::align_of(a),
+                    _ => align,
+                }
+            } else {
+                align
             };
             let last_line = wrapped.len().saturating_sub(1);
             for (j, text) in wrapped.into_iter().enumerate() {
@@ -294,10 +364,10 @@ impl<'a> Formatter<'a> {
                 let width = (body_w - x_offset - right).max(1);
                 // Justified stretches every wrapped line to both edges except the paragraph's last,
                 // which typography leaves ragged (flush-left).
-                let line_align = if matches!(align, TextAlign::Justified) && j == last_line {
+                let line_align = if matches!(para_align, TextAlign::Justified) && j == last_line {
                     TextAlign::Left
                 } else {
-                    align
+                    para_align
                 };
                 lines.push(LayoutLine {
                     text,
@@ -328,6 +398,7 @@ impl<'a> Formatter<'a> {
             color,
             kind,
             currency,
+            can_grow,
         })
     }
 
@@ -647,7 +718,7 @@ impl<'a> Formatter<'a> {
         let mut height = section.height.0;
         for (o, p) in section.objects.iter().zip(&plans) {
             if let Some(p) = p {
-                if o.format.can_grow && p.lines.len() > 1 {
+                if p.can_grow && p.lines.len() > 1 {
                     // Sum each line's own pitch: mixed paragraph fonts and 1.5/double/exact line
                     // spacing make lines unequal, so the grown height is their total, not count × one.
                     let text_h: i32 = p.lines.iter().map(|l| l.line_height.0).sum();
@@ -721,8 +792,7 @@ impl<'a> Formatter<'a> {
             return;
         }
         let height = self.measure_group_height(g);
-        let body_height = self.body_bottom;
-        if height <= body_height && self.cursor_y + height > self.body_bottom && self.cursor_y > 0 {
+        if self.cursor_y + height > self.body_bottom && self.cursor_y > self.page_body_top {
             self.finish_page();
             self.begin_page();
         }
@@ -815,6 +885,7 @@ impl<'a> Formatter<'a> {
     }
 
     pub(crate) fn emit_group(&mut self, g: &'a GroupInstance) {
+        self.prev_detail_values.clear();
         self.break_for_paging_limits(g.level);
         self.keep_group_together(g);
         // Counted after every break this group may force, since opening a page rebuilds the counters.
@@ -919,9 +990,11 @@ impl<'a> Formatter<'a> {
             // shows the value accumulated up to and including this record.
             self.advance_running_totals(row, &state);
             let mut visible = false;
+            self.in_detail_band = true;
             for s in &detail_bands {
                 visible |= self.emit_band(s, Some(row), &state, None);
             }
+            self.in_detail_band = false;
             // Only a record that printed counts against the cap ("*Visible* records per page").
             if visible {
                 self.records_on_page += 1;
@@ -994,10 +1067,12 @@ impl<'a> Formatter<'a> {
             let base = self.col_offset;
             self.col_offset = base + cur.col * pitch;
             let mut band_y = record_top;
+            self.in_detail_band = true;
             for (s, plans, h) in &banded {
                 self.emit_band_plans(s, plans, band_y, *h, Some(&ctx), &[], &[], None);
                 band_y += *h;
             }
+            self.in_detail_band = false;
             self.col_offset = base;
             cur.deepest = cur.deepest.max(band_y);
             // Only a record that printed counts against the cap ("*Visible* records per page").
@@ -1083,6 +1158,8 @@ impl<'a> Formatter<'a> {
         self.cur = Page::new(self.page_number as u32, self.page_size);
         self.cur.origin = self.origin;
         self.cursor_y = 0;
+        self.page_body_top = 0;
+        self.prev_detail_values.clear();
         // An underlay section is drawn once, on the page it lands on; a span left open by a page
         // turn has nothing left to back, so the new page starts with none.
         self.underlay_spans.clear();
@@ -1105,6 +1182,7 @@ impl<'a> Formatter<'a> {
     /// the record at the top of this page (the first record it will carry): before any record has
     /// printed this is the report's first record, otherwise the record now in scope.
     fn emit_page_header(&mut self) {
+        let prev_detail = std::mem::replace(&mut self.in_detail_band, false);
         let page_row = self
             .current_row
             .or_else(|| self.dataset.iter_detail_rows().first().copied());
@@ -1114,6 +1192,8 @@ impl<'a> Formatter<'a> {
             // Page Header is a fixed repeating band — can-grow is inert.
             self.emit_band_no_paginate(s, page_row, &state, false);
         }
+        self.in_detail_band = prev_detail;
+        self.page_body_top = self.cursor_y;
     }
 
     /// Open a continuation page and emit its repeating page header. Every page turn *after* the first
@@ -1205,6 +1285,7 @@ impl<'a> Formatter<'a> {
         self.page_content_heights.push(self.cursor_y);
         // Pin the page footer to the bottom. It resolves against the last record printed on this page
         // (Crystal's page-footer record context).
+        let prev_detail = std::mem::replace(&mut self.in_detail_band, false);
         let page_row = self.current_row;
         let pf: Vec<&Section> = self.bands.page_footer.clone();
         self.cursor_y = self.body_bottom;
@@ -1214,6 +1295,7 @@ impl<'a> Formatter<'a> {
             // reserved at the page bottom).
             self.emit_band_no_paginate(s, page_row, &state, false);
         }
+        self.in_detail_band = prev_detail;
         // Spans still open end here: the page body is their bottom.
         self.end_spans_at_page_break();
         let page = std::mem::replace(&mut self.cur, Page::new(0, self.page_size));

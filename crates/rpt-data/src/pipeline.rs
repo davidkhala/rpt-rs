@@ -28,7 +28,7 @@ pub use self::group::date_bucket;
 /// no report parameters — a record-selection or grouping formula that references `{?Param}` will fail
 /// to resolve it; use [`build_dataset_with_params`] when the report has parameters.
 pub fn build_dataset(source: &dyn RowSource, data_def: &DataDefinition) -> Dataset {
-    build_dataset_inner(source, data_def, &Parameters::new(), &[], None, None)
+    build_dataset_inner(source, data_def, &Parameters::new(), &[], None, None, false)
 }
 
 /// Like [`build_dataset`], but resolves `{?Param}` references in the record-selection and grouping
@@ -40,7 +40,7 @@ pub fn build_dataset_with_params(
     data_def: &DataDefinition,
     params: &Parameters,
 ) -> Dataset {
-    build_dataset_inner(source, data_def, params, &[], None, None)
+    build_dataset_inner(source, data_def, params, &[], None, None, false)
 }
 
 /// Like [`build_dataset_with_params`], but attaches the render's as-of date/time specials so a
@@ -52,7 +52,7 @@ pub fn build_dataset_with_params_at(
     params: &Parameters,
     datetime: DateTimeSpecials,
 ) -> Dataset {
-    build_dataset_inner(source, data_def, params, &[], None, Some(datetime))
+    build_dataset_inner(source, data_def, params, &[], None, Some(datetime), false)
 }
 
 /// Like [`build_dataset`], but reports every swallowed formula/selection failure to `sink` before
@@ -63,7 +63,15 @@ pub fn build_dataset_with_diagnostics(
     data_def: &DataDefinition,
     sink: &dyn DiagnosticSink,
 ) -> Dataset {
-    build_dataset_inner(source, data_def, &Parameters::new(), &[], Some(sink), None)
+    build_dataset_inner(
+        source,
+        data_def,
+        &Parameters::new(),
+        &[],
+        Some(sink),
+        None,
+        false,
+    )
 }
 
 /// A structural equality filter applied on top of the record-selection formula: keep only rows whose
@@ -89,7 +97,7 @@ pub fn build_dataset_with(
     params: &Parameters,
     extra: &[FieldFilter],
 ) -> Dataset {
-    build_dataset_inner(source, data_def, params, extra, None, None)
+    build_dataset_inner(source, data_def, params, extra, None, None, false)
 }
 
 /// Like [`build_dataset_with`], but attaches the render's as-of date/time specials so a subreport's
@@ -101,7 +109,7 @@ pub fn build_dataset_with_at(
     extra: &[FieldFilter],
     datetime: DateTimeSpecials,
 ) -> Dataset {
-    build_dataset_inner(source, data_def, params, extra, None, Some(datetime))
+    build_dataset_inner(source, data_def, params, extra, None, Some(datetime), false)
 }
 
 /// Everything the record pipeline can be told, for callers that need more than one option at a time.
@@ -119,6 +127,9 @@ pub struct DatasetOptions<'a> {
     pub sink: Option<&'a dyn DiagnosticSink>,
     /// The render's as-of instant for `CurrentDate`/`Today`/`CurrentDateTime`/`CurrentTime`.
     pub datetime: Option<DateTimeSpecials>,
+    /// Report-level `report_options.convert_null_field_to_default`: when `true`, null database
+    /// fields substitute their type default across selection, grouping, and formulas.
+    pub convert_null_fields: bool,
 }
 
 /// Build a [`Dataset`] with any combination of options — the general entry point.
@@ -139,6 +150,7 @@ pub fn build_dataset_opts(
         opts.extra,
         opts.sink,
         opts.datetime,
+        opts.convert_null_fields,
     )
 }
 
@@ -149,11 +161,13 @@ fn build_dataset_inner(
     extra: &[FieldFilter],
     sink: Option<&dyn DiagnosticSink>,
     datetime: Option<DateTimeSpecials>,
+    convert_null_fields: bool,
 ) -> Dataset {
     let formulas = match datetime {
         Some(dt) => compile_formulas_reporting(data_def, sink).with_datetime(dt),
         None => compile_formulas_reporting(data_def, sink),
-    };
+    }
+    .with_convert_null_fields(convert_null_fields);
     let mut rows = source.rows();
 
     // A cell that would not parse as its declared type was silently given a different one. Reported
@@ -216,7 +230,7 @@ fn build_dataset_inner(
                 if let Some(sink) = sink {
                     ctx = ctx.with_diagnostics(sink);
                 }
-                match vm::run(&chunk, &ctx) {
+                match vm::run_with(&chunk, &ctx, ctx.null_treatment()) {
                     Ok(Value::Bool(true)) => true,
                     // A clean `false` is ordinary filtering, not a failure — never a diagnostic.
                     Ok(Value::Bool(false)) => false,

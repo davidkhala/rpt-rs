@@ -63,26 +63,90 @@ impl ScheduledValues {
 }
 
 impl EvalSchedule {
-    /// Classify a report's formula fields into the scheduled passes.
+    /// Classify a report's formula fields into the scheduled passes, promoting any formula with
+    /// `EvaluateAfter(@Other)` to at least its target's pass and topologically sorting each pass so
+    /// targets run first (preserving definition order as tie-breaker and breaking cycles gracefully).
     pub fn classify(dd: &DataDefinition) -> EvalSchedule {
-        let mut sched = EvalSchedule::default();
+        struct Entry {
+            name: String,
+            chains: bool,
+            pass: EvalTime,
+            after: Vec<String>,
+        }
+
+        let mut entries: Vec<Entry> = Vec::new();
+        let mut deps: HashMap<String, Vec<String>> = HashMap::new();
         for f in &dd.field_definitions {
             let FieldKindData::Formula(ff) = &f.kind else {
                 continue;
             };
             let body = &ff.text.0;
-            // A formula that chains another formula, or reads a running total, is left to lazy
-            // print-time evaluation (its true class needs the chained formula's class).
-            let chains = references(body)
+            let after = evaluate_after_targets(body);
+            // A formula that chains another formula's value, or reads a running total, is left to
+            // lazy print-time evaluation; `EvaluateAfter(@Other)` is a pure ordering directive.
+            let stripped = strip_evaluate_after(body);
+            let chains = references(&stripped)
                 .any(|r| matches!(r.kind, RefKind::Formula | RefKind::RunningTotal));
-            if chains {
+            let pass = if chains {
+                EvalTime::WhilePrintingRecords
+            } else {
+                classify_eval_time(&stripped)
+            };
+            let name = f.name.to_lowercase();
+            if !after.is_empty() {
+                deps.insert(name.clone(), after.clone());
+            }
+            entries.push(Entry {
+                name,
+                chains,
+                pass,
+                after,
+            });
+        }
+
+        // Fixed-point pass promotion: if A declares `EvaluateAfter(B)`, A cannot run in an earlier
+        // pass than B (BeforeReading < WhileReading < WhilePrinting).
+        let mut pass_by_name: HashMap<String, EvalTime> =
+            entries.iter().map(|e| (e.name.clone(), e.pass)).collect();
+        loop {
+            let mut changed = false;
+            for e in &entries {
+                let Some(&cur) = pass_by_name.get(&e.name) else {
+                    continue;
+                };
+                let mut best = cur;
+                for target in &e.after {
+                    if let Some(&t_pass) = pass_by_name.get(target) {
+                        if eval_time_rank(t_pass) > eval_time_rank(best) {
+                            best = t_pass;
+                        }
+                    }
+                }
+                if eval_time_rank(best) > eval_time_rank(cur) {
+                    pass_by_name.insert(e.name.clone(), best);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        let mut sched = EvalSchedule::default();
+        for e in entries {
+            if e.chains {
                 continue;
             }
-            match classify_eval_time(body) {
-                EvalTime::BeforeReadingRecords => sched.before.push(f.name.to_lowercase()),
-                EvalTime::WhileReadingRecords => sched.while_reading.push(f.name.to_lowercase()),
+            let pass = pass_by_name.get(&e.name).copied().unwrap_or(e.pass);
+            match pass {
+                EvalTime::BeforeReadingRecords => sched.before.push(e.name),
+                EvalTime::WhileReadingRecords => sched.while_reading.push(e.name),
                 EvalTime::WhilePrintingRecords => {}
             }
+        }
+        if !deps.is_empty() {
+            sched.before = topo_sort(&sched.before, &deps);
+            sched.while_reading = topo_sort(&sched.while_reading, &deps);
         }
         sched
     }
@@ -139,6 +203,143 @@ impl EvalSchedule {
         }
         out
     }
+}
+
+fn eval_time_rank(t: EvalTime) -> u8 {
+    match t {
+        EvalTime::BeforeReadingRecords => 0,
+        EvalTime::WhileReadingRecords => 1,
+        EvalTime::WhilePrintingRecords => 2,
+    }
+}
+
+/// Find the next word-boundary occurrence of `"evaluateafter"` in `lower` (which must be ASCII
+/// lowercased from the original body so byte offsets align).
+fn find_evaluate_after_keyword(lower: &str, from: usize) -> Option<usize> {
+    let bytes = lower.as_bytes();
+    let mut i = from;
+    while let Some(rel) = lower[i..].find("evaluateafter") {
+        let pos = i + rel;
+        let before_ok =
+            pos == 0 || !(bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'_');
+        if before_ok {
+            return Some(pos);
+        }
+        i = pos + "evaluateafter".len();
+    }
+    None
+}
+
+/// Extract lowercase target formula names from every `EvaluateAfter(@name)` or
+/// `EvaluateAfter({@name})` directive in `body`.
+fn evaluate_after_targets(body: &str) -> Vec<String> {
+    let lower = body.to_ascii_lowercase();
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(pos) = find_evaluate_after_keyword(&lower, from) {
+        let after_idx = pos + "evaluateafter".len();
+        let after = &lower[after_idx..];
+        let trimmed = after.trim_start();
+        if let Some(inside) = trimmed.strip_prefix('(') {
+            if let Some(close) = inside.find(')') {
+                let arg = inside[..close]
+                    .trim()
+                    .trim_start_matches('{')
+                    .trim_end_matches('}')
+                    .trim()
+                    .trim_start_matches('@')
+                    .trim();
+                if !arg.is_empty() {
+                    out.push(arg.to_string());
+                }
+                let consumed = lower.len() - inside.len() + close + 1;
+                from = consumed;
+                continue;
+            }
+        }
+        from = after_idx;
+    }
+    out
+}
+
+/// Return `body` with `EvaluateAfter(...)` directives blanked out so its argument is not treated
+/// as a value-chaining formula reference.
+fn strip_evaluate_after(body: &str) -> String {
+    let lower = body.to_ascii_lowercase();
+    if !lower.contains("evaluateafter") {
+        return body.to_string();
+    }
+    let mut out = String::with_capacity(body.len());
+    let mut i = 0;
+    while i < body.len() {
+        if let Some(pos) = find_evaluate_after_keyword(&lower, i) {
+            out.push_str(&body[i..pos]);
+            let after = pos + "evaluateafter".len();
+            let ws = body[after..]
+                .bytes()
+                .take_while(|b| b.is_ascii_whitespace())
+                .count();
+            if body.as_bytes().get(after + ws) == Some(&b'(') {
+                if let Some(close) = body[after + ws + 1..].find(')') {
+                    i = after + ws + 1 + close + 1;
+                    continue;
+                }
+            }
+            out.push_str(&body[pos..after]);
+            i = after;
+        } else {
+            out.push_str(&body[i..]);
+            break;
+        }
+    }
+    out
+}
+
+/// Deterministic topological sort (Kahn's algorithm) over `names` using `deps` (`node -> prereqs`).
+/// Original definition order breaks ties; cycles fall back cleanly to definition order.
+fn topo_sort(names: &[String], deps: &HashMap<String, Vec<String>>) -> Vec<String> {
+    if names.len() <= 1 {
+        return names.to_vec();
+    }
+    let idx_of: HashMap<&str, usize> = names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.as_str(), i))
+        .collect();
+    let n = names.len();
+    let mut in_deg = vec![0usize; n];
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (u, name) in names.iter().enumerate() {
+        if let Some(prereqs) = deps.get(name) {
+            for p in prereqs {
+                if let Some(&v) = idx_of.get(p.as_str()) {
+                    if v != u && !adj[v].contains(&u) {
+                        adj[v].push(u);
+                        in_deg[u] += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut placed = vec![false; n];
+    let mut order = Vec::with_capacity(n);
+    while order.len() < n {
+        // Pick the earliest-defined ready node; if a cycle blocks all remaining nodes, break the
+        // cycle by picking the earliest-defined unplaced node.
+        let next = (0..n)
+            .find(|&i| !placed[i] && in_deg[i] == 0)
+            .or_else(|| (0..n).find(|&i| !placed[i]));
+        let Some(u) = next else {
+            break;
+        };
+        placed[u] = true;
+        order.push(names[u].clone());
+        for &w in &adj[u] {
+            in_deg[w] = in_deg[w].saturating_sub(1);
+        }
+    }
+    order
 }
 
 #[cfg(test)]
@@ -227,5 +428,82 @@ mod tests {
         let params = Parameters::new();
         let vals = sched.run(&[], &formulas, &state, &params);
         assert_eq!(vals.before["k"], Value::Number(15.0));
+    }
+
+    #[test]
+    fn evaluate_after_orders_shared_state_mutations() {
+        // `Consumer` is defined BEFORE `Producer` in field_definitions, but declares
+        // `EvaluateAfter({@Producer})` so `Producer` must run first on every record and only ONCE
+        // per record (evaluating `EvaluateAfter`'s argument would double-increment `x`).
+        let dd = DataDefinition {
+            field_definitions: vec![
+                formula_field(
+                    "Consumer",
+                    "EvaluateAfter({@Producer}); Global NumberVar x; x * 10 + {t.amt}",
+                ),
+                formula_field(
+                    "Producer",
+                    "WhileReadingRecords; Global NumberVar x; x := x + 1; x",
+                ),
+            ],
+            ..Default::default()
+        };
+        let formulas = compile_formulas(&dd);
+        let sched = EvalSchedule::classify(&dd);
+        assert_eq!(sched.while_reading, vec!["producer", "consumer"]);
+
+        let rows = vec![row("t.amt", 4.0, 0), row("t.amt", 7.0, 1)];
+        let state = SharedState::new();
+        let params = Parameters::new();
+        let vals = sched.run(&rows, &formulas, &state, &params);
+
+        let r0 = vals.record(0).unwrap();
+        assert_eq!(r0["producer"], Value::Number(1.0));
+        assert_eq!(r0["consumer"], Value::Number(14.0));
+
+        let r1 = vals.record(1).unwrap();
+        assert_eq!(r1["producer"], Value::Number(2.0));
+        assert_eq!(r1["consumer"], Value::Number(27.0));
+    }
+
+    #[test]
+    fn evaluate_after_promotes_before_reading_consumer_to_while_reading() {
+        // `Consumer` references no database fields of its own, so without promotion it would be
+        // scheduled in `before` and miss `Producer`'s `while_reading` update.
+        let dd = DataDefinition {
+            field_definitions: vec![
+                formula_field(
+                    "Consumer",
+                    "EvaluateAfter({@Producer}); Global NumberVar x; x",
+                ),
+                formula_field("Producer", "Global NumberVar x; x := {t.amt} * 2; x"),
+            ],
+            ..Default::default()
+        };
+        let formulas = compile_formulas(&dd);
+        let sched = EvalSchedule::classify(&dd);
+        assert!(sched.before.is_empty(), "{:?}", sched.before);
+        assert_eq!(sched.while_reading, vec!["producer", "consumer"]);
+
+        let rows = vec![row("t.amt", 5.0, 0)];
+        let state = SharedState::new();
+        let params = Parameters::new();
+        let vals = sched.run(&rows, &formulas, &state, &params);
+        let rec = vals.record(0).unwrap();
+        assert_eq!(rec["producer"], Value::Number(10.0));
+        assert_eq!(rec["consumer"], Value::Number(10.0));
+    }
+
+    #[test]
+    fn evaluate_after_cycles_fall_back_gracefully() {
+        let dd = DataDefinition {
+            field_definitions: vec![
+                formula_field("A", "EvaluateAfter(@B); 1"),
+                formula_field("B", "EvaluateAfter(@A); 2"),
+            ],
+            ..Default::default()
+        };
+        let sched = EvalSchedule::classify(&dd);
+        assert_eq!(sched.before, vec!["a", "b"]);
     }
 }

@@ -484,8 +484,8 @@ fn convert(value_type: FieldValueType, cell: Option<&Cell>) -> Value {
             .and_then(|t| parse_datetime_cell(t))
             .map(|(d, t)| Value::DateTime(d, t))
             .unwrap_or_else(|| str_or_null(cell)),
-        // String / memo / blob stored as text: absent = empty string.
-        _ => Value::Str(cell.cloned().unwrap_or_default()),
+        // String / memo / blob stored as text: absent cell stays Null; explicit empty string stays "".
+        _ => str_or_null(cell),
     }
 }
 
@@ -1096,6 +1096,52 @@ mod tests {
         assert_eq!(
             cell_to_value(T::DateTime, Some(&text(&impossible.to_string()))),
             Value::Str(impossible.to_string())
+        );
+    }
+
+    #[test]
+    fn absent_string_and_memo_cells_stay_null_while_empty_text_stays_empty() {
+        use crate::context::{DataContext, FormulaRegistry};
+        use rpt_formula::eval::EvalContext;
+        use rpt_formula::{parse, RefKind, Syntax};
+        use FieldValueType as T;
+
+        for vt in [T::String, T::PersistentMemo] {
+            let (absent, c0) = cell_to_value_reporting(vt, None);
+            assert_eq!(absent, Value::Null, "{vt:?}");
+            assert_eq!(c0, None, "{vt:?}");
+
+            let (empty, c1) = cell_to_value_reporting(vt, Some(&Cell::Text(String::new())));
+            assert_eq!(empty, Value::Str(String::new()), "{vt:?}");
+            assert_eq!(c1, None, "{vt:?}");
+        }
+
+        let sd = rpt_model::SavedData {
+            columns: vec![rpt_model::SavedColumn {
+                name: "t.s".into(),
+                value_type: T::String,
+            }],
+            rows: vec![vec![None], vec![Some(String::new())]],
+            ..Default::default()
+        };
+        let src = SavedDataSource::new(&sd);
+        let rows = src.rows();
+        let mut reg = FormulaRegistry::new();
+        let (ast, _) = parse("IsNull({t.s})", Syntax::Crystal);
+        reg.insert(
+            "check".into(),
+            crate::context::CompiledFormula {
+                chunk: rpt_formula::eval::vm::compile(&ast),
+                null_treatment: rpt_formula::NullTreatment::Exception,
+            },
+        );
+        assert_eq!(
+            DataContext::new(&rows[0], &reg).resolve(RefKind::Formula, "check"),
+            Some(Value::Bool(true))
+        );
+        assert_eq!(
+            DataContext::new(&rows[1], &reg).resolve(RefKind::Formula, "check"),
+            Some(Value::Bool(false))
         );
     }
 

@@ -35,6 +35,7 @@ mod format;
 mod paginate;
 mod place;
 mod resolve;
+mod rich_text;
 mod sections;
 mod tabs;
 mod text;
@@ -58,7 +59,7 @@ use rpt_pages::{
     PageSize, PagedDocument, Point, TextAlign,
 };
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
 /// Whether a decoded image format is one browsers can render inline (so it is worth carrying as a
@@ -177,6 +178,8 @@ pub(crate) struct TextPlan {
     /// pure data — a plan that is built and then discarded (a suppressed or blank band) records
     /// nothing, because the fixup is pushed by the emit path, not here.
     pub(crate) currency: Option<resolve::CurrencyMark>,
+    /// Effective `can_grow` flag after evaluating any `Enable_Can_Grow` conditional formula.
+    pub(crate) can_grow: bool,
 }
 
 /// Lay out a whole report against its dataset, producing the paginated Page IR. Uses the
@@ -508,6 +511,15 @@ pub(crate) struct Formatter<'a> {
     /// index 1 = strip 2, …) by wide cross-tabs. Drained by [`Formatter::finish_page`] right after
     /// the main vertical page without incrementing `page_number` or repeating page headers/footers.
     overflow_pages: Vec<Vec<DrawOp>>,
+    /// Vertical cursor immediately below the current page's Page Header (or `0` when no Page Header
+    /// printed). Used by `KeepGroupTogether` to tell an empty page apart from a page that already
+    /// carries body content.
+    page_body_top: i32,
+    /// `true` while emitting a Detail band (single- or multi-column), gating `suppress_if_duplicated`.
+    in_detail_band: bool,
+    /// Most recently emitted detail-row text per `(section_name, object_name)` on the current page
+    /// and group, for `CommonFieldFormat::suppress_if_duplicated`.
+    prev_detail_values: HashMap<(String, String), String>,
 }
 
 /// A placed text run whose value depends on the final page count (`TotalPageCount` / `PageNofM`),
@@ -665,6 +677,9 @@ impl<'a> Formatter<'a> {
             underlay_spans: Vec::new(),
             page_content_heights: Vec::new(),
             overflow_pages: Vec::new(),
+            page_body_top: 0,
+            in_detail_band: false,
+            prev_detail_values: HashMap::new(),
         }
     }
 

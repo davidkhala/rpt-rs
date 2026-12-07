@@ -305,6 +305,26 @@ impl Formatter<'_> {
     /// per wrapped line (with vertical alignment and per-line rotation), the page-total fixup for a
     /// `TotalPageCount`/`PageNofM` field, and the border stroke (on top).
     fn emit_text_object(&mut self, obj: &ReportObject, plan: Option<&TextPlan>, at: &Placement) {
+        if self.in_detail_band {
+            if let (ReportObjectKind::Field(f), Some(plan)) = (&obj.kind, plan) {
+                if f.format
+                    .as_ref()
+                    .is_some_and(|ff| ff.common.suppress_if_duplicated)
+                {
+                    let rendered_text: String = plan
+                        .lines
+                        .iter()
+                        .map(|l| l.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let key = (at.section_name.to_string(), obj.name.clone());
+                    if self.prev_detail_values.get(&key) == Some(&rendered_text) {
+                        return;
+                    }
+                    self.prev_detail_values.insert(key, rendered_text);
+                }
+            }
+        }
         let rect = self.page_rect(&obj.bounds, at.origin_y);
         // Background fill goes *behind* the text; the border stroke on top. Drawing them in one
         // rect after the text would paint the fill over the glyphs (a black header bar with
@@ -422,7 +442,7 @@ impl Formatter<'_> {
         }
         self.push_border(obj, rect, at.section_name, at.instance);
         let link_rect = if let Some(plan) = plan {
-            if obj.format.text_rotation.degrees() % 180 != 90 && obj.format.can_grow {
+            if obj.format.text_rotation.degrees() % 180 != 90 && plan.can_grow {
                 let total_h: i32 = plan.lines.iter().map(|l| l.line_height.0).sum();
                 Rect {
                     height: Twips(rect.height.0.max(total_h)),
@@ -879,7 +899,6 @@ impl Formatter<'_> {
                 // A child page break: each subsequent chunk starts a fresh parent page.
                 self.finish_page();
                 self.begin_page();
-                self.cursor_y = 0;
             }
             // Row boundaries = the distinct op-bottom Y values in the chunk (detail rows are stacked
             // bands, so op-bottoms cluster at row edges); a slice breaks at one of these.
@@ -891,9 +910,13 @@ impl Formatter<'_> {
             let mut y_lo = 0;
             let mut first_slice = true;
             loop {
-                // The first slice of a chunk anchors at the box top; a slice after a soft break starts
-                // at the top of the fresh page.
-                let parent_top = if first_slice { rect.top.0 } else { 0 };
+                // The first slice of the first chunk anchors at the box top; continuation slices
+                // start below any parent Page Header (`self.cursor_y`).
+                let parent_top = if ci == 0 && first_slice {
+                    rect.top.0
+                } else {
+                    self.cursor_y
+                };
                 first_slice = false;
                 // Available body height for this slice (`.max(1)` guarantees forward progress even if
                 // the box top sits at/below the body bottom, so the loop can never spin).
@@ -944,7 +967,6 @@ impl Formatter<'_> {
                 // Soft break: the chunk overflows this page, so continue it on the next.
                 self.finish_page();
                 self.begin_page();
-                self.cursor_y = 0;
             }
         }
         // Advance past the merged subreport ids so the parent's next placement id is unique.
@@ -1005,12 +1027,14 @@ impl Formatter<'_> {
                 extra: &link_filters,
                 sink: Some(&sub_sink),
                 datetime,
+                convert_null_fields: sub_report.report_options.convert_null_field_to_default,
             },
         );
         let formulas = match datetime {
             Some(dt) => compile_formulas_at(&sub_report.data_definition, dt),
             None => compile_formulas(&sub_report.data_definition),
-        };
+        }
+        .with_convert_null_fields(sub_report.report_options.convert_null_field_to_default);
         // ... and the parent's number separators, so a subreport's `CStr({x})` prints like the parent's.
         let formulas = match self.formulas.separators() {
             Some(sep) => formulas.with_separators(sep),

@@ -81,6 +81,9 @@ pub struct FormulaRegistry {
     /// The separators a bare numeric `ToText`/`CStr` prints with (the render locale's). `None` = not
     /// supplied: the en-US pair.
     separators: Option<NumberSeparators>,
+    /// Report-level `convert_null_field_to_default` option: when `true`, overrides per-formula
+    /// exception treatment and substitutes type defaults for null database fields everywhere.
+    convert_null_fields: bool,
 }
 
 impl FormulaRegistry {
@@ -138,6 +141,17 @@ impl FormulaRegistry {
     pub fn with_separators(mut self, separators: NumberSeparators) -> FormulaRegistry {
         self.separators = Some(separators);
         self
+    }
+
+    /// Set whether report-level `convert_null_field_to_default` is active (chainable).
+    pub fn with_convert_null_fields(mut self, convert: bool) -> FormulaRegistry {
+        self.convert_null_fields = convert;
+        self
+    }
+
+    /// Whether report-level `convert_null_field_to_default` is enabled on this registry.
+    pub fn convert_null_fields(&self) -> bool {
+        self.convert_null_fields
     }
 
     /// The separators attached to this registry, if any. A child (sub)report registry is built with the
@@ -405,6 +419,16 @@ impl<'a> DataContext<'a> {
     pub fn with_record_number(self, record_number: i64) -> Self {
         self.with_special("recordnumber", Value::Number(record_number as f64))
     }
+
+    /// Effective null-treatment for ad-hoc formula evaluation (record selection, conditional
+    /// formatting) under this context's report options.
+    pub fn null_treatment(&self) -> NullTreatment {
+        if self.formulas.convert_null_fields() {
+            NullTreatment::DefaultValue
+        } else {
+            NullTreatment::Exception
+        }
+    }
 }
 
 impl EvalContext for DataContext<'_> {
@@ -448,7 +472,12 @@ impl EvalContext for DataContext<'_> {
                 // the underlying error first so a strict caller can surface the broken formula. The
                 // formula's null-treatment decides whether a null field it reads propagates or is
                 // replaced by its type default.
-                let result = match vm::run_with(&compiled.chunk, self, compiled.null_treatment) {
+                let treatment = if self.formulas.convert_null_fields() {
+                    NullTreatment::DefaultValue
+                } else {
+                    compiled.null_treatment
+                };
+                let result = match vm::run_with(&compiled.chunk, self, treatment) {
                     Ok(value) => value,
                     Err(err) => {
                         if let Some(sink) = self.sink {

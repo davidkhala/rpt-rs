@@ -106,6 +106,9 @@ fn collect(r: &Report, live: &HashSet<String>, used: &mut HashSet<String>) {
             add_field_ref(used, &h.parent_id_field);
             add_field_ref(used, &h.instance_id_field);
         }
+        for h in &g.hierarchical {
+            add_body_fields(used, &h.condition);
+        }
     }
     for s in &dd.record_sorts {
         add_field_ref(used, &s.field);
@@ -624,6 +627,29 @@ mod tests {
         assert!(
             used.contains("employee.employee_id"),
             "hierarchy instance-ID field not fetched: {used:?}"
+        );
+    }
+
+    #[test]
+    fn specified_order_grouping_fetches_condition_fields() {
+        use rpt_model::{Group, HierarchicalGroupValue};
+        let db = Database {
+            tables: vec![tbl("orders", &["id", "priority"])],
+            links: vec![],
+        };
+        let mut r = report(db, vec![field_obj("{orders.id}")], &[]);
+        r.data_definition.groups = vec![Group {
+            condition_field: "orders.id".into(),
+            hierarchical: vec![HierarchicalGroupValue {
+                value_name: "High".into(),
+                condition: r#"{orders.priority} = "Urgent""#.into(),
+            }],
+            ..Default::default()
+        }];
+        let used = used_database_fields(&r);
+        assert!(
+            used.contains("orders.priority"),
+            "specified-order condition field not fetched: {used:?}"
         );
     }
 

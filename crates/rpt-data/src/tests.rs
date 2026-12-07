@@ -966,6 +966,41 @@ fn formula_null_treatment_controls_null_field_default() {
     );
 }
 
+#[test]
+fn report_convert_null_field_to_default_overrides_exception_formulas_and_selection() {
+    use rpt_formula::eval::EvalContext;
+    use rpt_formula::RefKind;
+
+    let mut amt = FieldDef::default();
+    amt.name = "t.amt".to_string();
+    amt.value_type = FieldValueType::Number;
+
+    // Formula defaults to Exception, but report-level convert_null_fields overrides it.
+    let except = formula_field("Except", "{t.amt} + 1");
+
+    let mut dd = DataDefinition::default();
+    dd.field_definitions = vec![amt, except];
+    dd.record_selection = Some(rpt_model::Formula("{t.amt} = 0".into()));
+
+    let sd = saved(&[("t.amt", FieldValueType::Number)], &[&[""]]);
+    let src = SavedDataSource::new(&sd);
+    let ds = build_dataset_opts(
+        &src,
+        &dd,
+        DatasetOptions {
+            convert_null_fields: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(ds.row_count, 1);
+    let formulas = compile_formulas(&dd).with_convert_null_fields(true);
+    let ctx = DataContext::new(&ds.details[0], &formulas);
+    assert_eq!(
+        ctx.resolve(RefKind::Formula, "Except"),
+        Some(Value::Number(1.0))
+    );
+}
+
 // ---- Top N group sort DiscardOthers ----
 
 fn topn_group(field: &str, summed: &str, n: u16, discard: bool) -> Group {

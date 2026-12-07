@@ -55,6 +55,8 @@ pub(super) enum DateTimeFn {
     IsDate,
     IsTime,
     IsDateTime,
+    Days360,
+    YearFrac,
 }
 
 /// Handle a date/time builtin (routed here from [`super::call`]).
@@ -196,6 +198,31 @@ pub(super) fn call(b: DateTimeFn, name: &str, args: &[Value]) -> Result<Value, E
             Value::Str(s) => matches!(parse_date_literal(s), Ok(Value::DateTime(..))),
             _ => false,
         })),
+        B::Days360 => {
+            let d1 = date_of(name, arg(name, args, 0)?)?;
+            let d2 = date_of(name, arg(name, args, 1)?)?;
+            let european = match args.get(2) {
+                None => false,
+                Some(Value::Bool(b)) => *b,
+                Some(v) => v.as_number().ok_or_else(|| mismatch(name, v))? != 0.0,
+            };
+            Ok(Value::Number(days360(d1, d2, european) as f64))
+        }
+        B::YearFrac => {
+            let d1 = date_of(name, arg(name, args, 0)?)?;
+            let d2 = date_of(name, arg(name, args, 1)?)?;
+            let basis = match args.get(2) {
+                None => 0,
+                Some(v) => {
+                    let n = v.as_number().ok_or_else(|| mismatch(name, v))?;
+                    if !(0.0..=4.0).contains(&n) || n.fract() != 0.0 {
+                        return Err(bad_arg(name, "basis must be an integer 0..=4"));
+                    }
+                    n as i32
+                }
+            };
+            Ok(Value::Number(yearfrac(d1, d2, basis)))
+        }
     }
 }
 
@@ -412,17 +439,99 @@ fn add_months(d: Date, n: i32) -> Date {
     Date::new(year, month, d.day.min(dim))
 }
 
+fn is_leap_year(year: i32) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
 fn days_in_month(year: i32, month: u8) -> u8 {
     match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
         _ => {
-            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+            if is_leap_year(year) {
                 29
             } else {
                 28
             }
         }
+    }
+}
+
+fn days360(d1: Date, d2: Date, european: bool) -> i64 {
+    let mut day1 = i64::from(d1.day);
+    let mut day2 = i64::from(d2.day);
+    if european {
+        day1 = day1.min(30);
+        day2 = day2.min(30);
+    } else {
+        let is_last_feb = |d: Date| d.month == 2 && d.day == days_in_month(d.year, 2);
+        if is_last_feb(d1) {
+            day1 = 30;
+            if is_last_feb(d2) {
+                day2 = 30;
+            }
+        }
+        if day1 == 31 {
+            day1 = 30;
+        }
+        if day2 == 31 && day1 >= 30 {
+            day2 = 30;
+        }
+    }
+    (i64::from(d2.year) - i64::from(d1.year)) * 360
+        + (i64::from(d2.month) - i64::from(d1.month)) * 30
+        + (day2 - day1)
+}
+
+fn contains_feb29(lo: Date, hi: Date) -> bool {
+    (lo.year..=hi.year).any(|y| {
+        if !is_leap_year(y) {
+            return false;
+        }
+        let feb29 = Date::new(y, 2, 29).to_days();
+        lo.to_days() <= feb29 && feb29 <= hi.to_days()
+    })
+}
+
+fn yearfrac(d1: Date, d2: Date, basis: i32) -> f64 {
+    let (lo, hi) = if d1.to_days() <= d2.to_days() {
+        (d1, d2)
+    } else {
+        (d2, d1)
+    };
+    if lo == hi {
+        return 0.0;
+    }
+    let actual = (hi.to_days() - lo.to_days()) as f64;
+    match basis {
+        0 => days360(lo, hi, false) as f64 / 360.0,
+        1 => {
+            let denom = if lo.year == hi.year {
+                if is_leap_year(lo.year) {
+                    366.0
+                } else {
+                    365.0
+                }
+            } else if hi.year == lo.year + 1
+                && (hi.month < lo.month || (hi.month == lo.month && hi.day <= lo.day))
+            {
+                if contains_feb29(lo, hi) {
+                    366.0
+                } else {
+                    365.0
+                }
+            } else {
+                let total_days: f64 = (lo.year..=hi.year)
+                    .map(|y| if is_leap_year(y) { 366.0 } else { 365.0 })
+                    .sum();
+                total_days / f64::from(hi.year - lo.year + 1)
+            };
+            actual / denom
+        }
+        2 => actual / 360.0,
+        3 => actual / 365.0,
+        4 => days360(lo, hi, true) as f64 / 360.0,
+        _ => 0.0,
     }
 }
 
@@ -708,5 +817,32 @@ mod tests {
             num(r#"DatePart("ww", #1/1/2004#, crSunday, crFirstFullWeek)"#),
             52.0
         );
+    }
+
+    #[test]
+    fn days360_and_yearfrac() {
+        // US NASD February end-of-month rule & non-symmetry.
+        assert_eq!(num("Days360(#2/28/2023#, #3/31/2023#)"), 30.0);
+        assert_eq!(num("Days360(#2/29/2024#, #2/28/2025#)"), 360.0);
+        assert_eq!(num("Days360(#3/15/2024#, #3/31/2024#)"), 16.0);
+        assert_eq!(num("Days360(#3/31/2024#, #3/15/2024#)"), -15.0);
+        // European method clamps both 31sts independently.
+        assert_eq!(num("Days360(#1/31/2024#, #3/31/2024#, true)"), 60.0);
+        assert_eq!(num("Days360(#3/15/2024#, #3/31/2024#, true)"), 15.0);
+
+        // YearFrac bases 0..=4.
+        assert!((num("YearFrac(#1/1/2023#, #7/1/2023#, 0)") - 0.5).abs() < 1e-9);
+        // Basis 1: leap year 2024 uses 366.
+        assert!((num("YearFrac(#1/1/2024#, #7/2/2024#, 1)") - 183.0 / 366.0).abs() < 1e-9);
+        // Basis 1 across >1 year uses average days/year across 2023..=2025.
+        let avg_denom = (365.0 + 366.0 + 365.0) / 3.0;
+        assert!((num("YearFrac(#1/1/2023#, #1/1/2025#, 1)") - 731.0 / avg_denom).abs() < 1e-9);
+        assert!((num("YearFrac(#1/1/2023#, #7/1/2023#, 2)") - 181.0 / 360.0).abs() < 1e-9);
+        assert!((num("YearFrac(#1/1/2023#, #7/1/2023#, 3)") - 181.0 / 365.0).abs() < 1e-9);
+        assert!((num("YearFrac(#1/31/2024#, #3/31/2024#, 4)") - 60.0 / 360.0).abs() < 1e-9);
+        assert!(matches!(
+            run("YearFrac(#1/1/2024#, #2/1/2024#, 5)"),
+            Err(EvalError::BadArg(_))
+        ));
     }
 }

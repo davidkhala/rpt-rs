@@ -588,7 +588,7 @@ mod tests {
     }
 
     #[test]
-    fn a_dialect_without_push_down_reports_the_selection_without_changing_the_sql() {
+    fn sqlite_pushes_translatable_selection_and_reports_untranslatable_conjuncts() {
         use rpt_query::{build_query_full, Dialect};
         let database = Database {
             tables: vec![rpt_model::Table {
@@ -602,8 +602,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let without = build_query_full(&database, &[], None, &[], Dialect::Sqlite).unwrap();
-        let with = build_query_full(
+        let pushed_only = build_query_full(
             &database,
             &[],
             Some("{countries.id} > 1"),
@@ -611,10 +610,19 @@ mod tests {
             Dialect::Sqlite,
         )
         .unwrap();
+        assert!(pushed_only.sql.contains("WHERE"), "{}", pushed_only.sql);
+        assert!(pushed_only.not_pushed.is_empty());
 
-        assert_eq!(with.sql, without.sql);
-        assert!(without.not_pushed.is_empty());
-        assert_eq!(with.not_pushed, vec!["{countries.id} > 1".to_string()]);
+        let partial = build_query_full(
+            &database,
+            &[],
+            Some("{countries.id} > 1 and {@flag} = 1"),
+            &[],
+            Dialect::Sqlite,
+        )
+        .unwrap();
+        assert!(partial.sql.contains("WHERE"), "{}", partial.sql);
+        assert_eq!(partial.not_pushed, vec!["{@flag} = 1".to_string()]);
     }
 
     #[test]

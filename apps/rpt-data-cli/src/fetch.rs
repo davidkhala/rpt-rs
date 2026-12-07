@@ -202,6 +202,7 @@ pub(crate) fn run(opts: FetchOpts<'_>) -> Result<(), CliError> {
             DatasetOptions {
                 params: Some(&parameters),
                 sink: Some(&sink),
+                convert_null_fields: report.report_options.convert_null_field_to_default,
                 ..Default::default()
             },
         );

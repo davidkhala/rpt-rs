@@ -123,7 +123,7 @@ pub fn build(
         };
         let coerced = values
             .iter()
-            .map(|v| coerce(kind, v))
+            .map(|v| parse_param_value(kind, v))
             .collect::<Result<Vec<Value>, String>>()
             .map_err(|e| DatasourceError::Params(format!("parameter {key:?}: {e}")))?;
         let value = if allow_multiple {
@@ -209,6 +209,63 @@ fn kind_name(kind: Vk) -> &'static str {
         Vk::StringParameter => "String",
         _ => "String",
     }
+}
+
+fn parse_param_value(kind: Vk, s: &str) -> Result<Value, String> {
+    let t = s.trim();
+    let (lo_incl_opt, hi_incl_opt, inner) = if (t.starts_with('[') || t.starts_with('('))
+        && (t.ends_with(']') || t.ends_with(')'))
+        && t.len() >= 2
+    {
+        (
+            Some(t.starts_with('[')),
+            Some(t.ends_with(']')),
+            &t[1..t.len() - 1],
+        )
+    } else if (t.starts_with('[') || t.starts_with('(')) && t.contains("..") {
+        (Some(t.starts_with('[')), None, &t[1..])
+    } else if (t.ends_with(']') || t.ends_with(')')) && t.contains("..") {
+        (None, Some(t.ends_with(']')), &t[..t.len() - 1])
+    } else if matches!(
+        kind,
+        Vk::NumberParameter
+            | Vk::CurrencyParameter
+            | Vk::DateParameter
+            | Vk::TimeParameter
+            | Vk::DateTimeParameter
+    ) && t.contains("..")
+    {
+        (None, None, t)
+    } else {
+        return coerce(kind, s);
+    };
+
+    let Some((lo_raw, hi_raw)) = inner.split_once("..") else {
+        return coerce(kind, s);
+    };
+    let lo_s = lo_raw.trim();
+    let hi_s = hi_raw.trim();
+    if lo_s.is_empty() && hi_s.is_empty() {
+        return Err(format!(
+            "{s:?} is an empty range (supply at least one bound)"
+        ));
+    }
+    let (lo, lo_incl) = if lo_s.is_empty() {
+        (Value::Null, false)
+    } else {
+        (coerce(kind, lo_s)?, lo_incl_opt.unwrap_or(true))
+    };
+    let (hi, hi_incl) = if hi_s.is_empty() {
+        (Value::Null, false)
+    } else {
+        (coerce(kind, hi_s)?, hi_incl_opt.unwrap_or(true))
+    };
+    Ok(Value::Range {
+        lo: Box::new(lo),
+        hi: Box::new(hi),
+        lo_incl,
+        hi_incl,
+    })
 }
 
 fn coerce(kind: Vk, s: &str) -> Result<Value, String> {
@@ -444,5 +501,134 @@ mod suggestion_tests {
     #[test]
     fn no_declared_parameters_yields_no_suggestion() {
         assert_eq!(nearest("anything", &[]), None);
+    }
+}
+
+#[cfg(test)]
+mod cli_range_param_tests {
+    use super::{build, Vk};
+    use crate::event::FetchObserver;
+    use rpt_formula::eval::{Date, Value};
+    use rpt_model::{DataDefinition, FieldDef, FieldKindData, ParameterField, Report};
+
+    struct NoopObserver;
+    impl FetchObserver for NoopObserver {}
+
+    fn report_with_param(name: &str, kind: Vk, multi: bool) -> Report {
+        Report {
+            data_definition: DataDefinition {
+                field_definitions: vec![FieldDef {
+                    name: name.into(),
+                    kind: FieldKindData::Parameter(Box::new(ParameterField {
+                        value_kind: kind,
+                        allow_multiple_values: multi,
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn parses_closed_half_open_and_unbounded_numeric_date_and_string_ranges() {
+        let obs = NoopObserver;
+        let r_num = report_with_param("N", Vk::NumberParameter, true);
+        let raw = vec![
+            ("N".into(), "1..10".into()),
+            ("N".into(), "[1..10)".into()),
+            ("N".into(), "(1..10]".into()),
+            ("N".into(), "(1..10)".into()),
+            ("N".into(), "(5..".into()),
+            ("N".into(), "..20]".into()),
+        ];
+        let (params, _) = build(&r_num, &raw, &obs).unwrap();
+        assert_eq!(
+            params["n"],
+            Value::Array(vec![
+                Value::Range {
+                    lo: Box::new(Value::Number(1.0)),
+                    hi: Box::new(Value::Number(10.0)),
+                    lo_incl: true,
+                    hi_incl: true,
+                },
+                Value::Range {
+                    lo: Box::new(Value::Number(1.0)),
+                    hi: Box::new(Value::Number(10.0)),
+                    lo_incl: true,
+                    hi_incl: false,
+                },
+                Value::Range {
+                    lo: Box::new(Value::Number(1.0)),
+                    hi: Box::new(Value::Number(10.0)),
+                    lo_incl: false,
+                    hi_incl: true,
+                },
+                Value::Range {
+                    lo: Box::new(Value::Number(1.0)),
+                    hi: Box::new(Value::Number(10.0)),
+                    lo_incl: false,
+                    hi_incl: false,
+                },
+                Value::Range {
+                    lo: Box::new(Value::Number(5.0)),
+                    hi: Box::new(Value::Null),
+                    lo_incl: false,
+                    hi_incl: false,
+                },
+                Value::Range {
+                    lo: Box::new(Value::Null),
+                    hi: Box::new(Value::Number(20.0)),
+                    lo_incl: false,
+                    hi_incl: true,
+                },
+            ])
+        );
+
+        let r_date = report_with_param("D", Vk::DateParameter, false);
+        let (dp, _) = build(
+            &r_date,
+            &[("D".into(), "2024-01-01..2024-12-31".into())],
+            &obs,
+        )
+        .unwrap();
+        assert_eq!(
+            dp["d"],
+            Value::Range {
+                lo: Box::new(Value::Date(Date::new(2024, 1, 1))),
+                hi: Box::new(Value::Date(Date::new(2024, 12, 31))),
+                lo_incl: true,
+                hi_incl: true,
+            }
+        );
+
+        // String parameter: unbracketed `..` stays a literal string, bracketed becomes a Range.
+        let r_str = report_with_param("S", Vk::StringParameter, true);
+        let (sp, _) = build(
+            &r_str,
+            &[
+                ("S".into(), "Wait...".into()),
+                ("S".into(), "[A..M)".into()),
+            ],
+            &obs,
+        )
+        .unwrap();
+        assert_eq!(
+            sp["s"],
+            Value::Array(vec![
+                Value::Str("Wait...".into()),
+                Value::Range {
+                    lo: Box::new(Value::Str("A".into())),
+                    hi: Box::new(Value::Str("M".into())),
+                    lo_incl: true,
+                    hi_incl: false,
+                },
+            ])
+        );
+
+        // Empty range `..` is rejected.
+        assert!(build(&r_num, &[("N".into(), "..".into())], &obs).is_err());
     }
 }

@@ -28,6 +28,9 @@ pub(super) enum StringFn {
     StrCmp,
     Chr,
     Asc,
+    UrlEncode,
+    UrlDecode,
+    NumericText,
 }
 
 /// Handle a string builtin (routed here from [`super::call`]).
@@ -210,7 +213,60 @@ pub(super) fn call(b: StringFn, name: &str, args: &[Value]) -> Result<Value, Eva
             Some(c) => Ok(Value::Number(c as u32 as f64)),
             None => Err(bad_arg(name, "empty string")),
         },
+        B::UrlEncode => Ok(Value::Str(url_encode(&str_arg(name, args, 0)?))),
+        B::UrlDecode => Ok(Value::Str(url_decode(&str_arg(name, args, 0)?))),
+        B::NumericText => {
+            let s = str_arg(name, args, 0)?;
+            Ok(Value::Bool(
+                s.trim().parse::<f64>().is_ok_and(f64::is_finite),
+            ))
+        }
     }
+}
+
+fn url_encode(s: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        }
+    }
+    out
+}
+
+fn url_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut raw = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                raw.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hi = (bytes[i + 1] as char).to_digit(16);
+                let lo = (bytes[i + 2] as char).to_digit(16);
+                if let (Some(h), Some(l)) = (hi, lo) {
+                    raw.push(((h << 4) | l) as u8);
+                    i += 3;
+                } else {
+                    raw.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                raw.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&raw).into_owned()
 }
 
 fn proper_case(s: String) -> String {
@@ -340,5 +396,32 @@ mod tests {
             run(r#"Join("notarray", ",")"#),
             Err(EvalError::TypeMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn url_encode_decode_and_numeric_text() {
+        assert_eq!(
+            text(r#"UrlEncode("a b/c?x=1&y=é")"#),
+            "a%20b%2Fc%3Fx%3D1%26y%3D%C3%A9"
+        );
+        assert_eq!(text(r#"UrlEncode("AZaz09-_.~")"#), "AZaz09-_.~");
+        assert_eq!(
+            text(r#"UrlDecode("a+b%2Fc%3Fx%3D1%26y%3D%C3%A9")"#),
+            "a b/c?x=1&y=é"
+        );
+        assert_eq!(text(r#"UrlDecode("100%ZZ")"#), "100%ZZ");
+        assert_eq!(run(r#"NumericText("  -42.5 ")"#), Ok(Value::Bool(true)));
+        assert_eq!(run(r#"NumericText("abc")"#), Ok(Value::Bool(false)));
+        assert_eq!(run(r#"NumericText("NaN")"#), Ok(Value::Bool(false)));
+
+        let ctx = crate::eval::MapContext::default().with_field(
+            crate::token::RefKind::Field,
+            "t.s",
+            Value::Null,
+        );
+        for expr in ["UrlEncode({t.s})", "UrlDecode({t.s})", "NumericText({t.s})"] {
+            let (ast, _) = parse(expr, Syntax::Crystal);
+            assert_eq!(eval(&ast, &ctx), Ok(Value::Null), "{expr}");
+        }
     }
 }

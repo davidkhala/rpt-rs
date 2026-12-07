@@ -346,15 +346,28 @@ mod tests {
         let mut params = Parameters::new();
         params.insert("region".into(), Value::Str("West".into()));
 
-        let pg = plan_queries(&report, &params, Dialect::Postgres);
-        assert!(
-            pg.queries[0].sql.contains("'West'"),
-            "{}",
-            pg.queries[0].sql
-        );
-        assert!(pg.queries[0].not_pushed.is_empty());
+        for dialect in [Dialect::Postgres, Dialect::Sqlite] {
+            let plan = plan_queries(&report, &params, dialect);
+            assert!(
+                plan.queries[0].sql.contains("'West'"),
+                "{}",
+                plan.queries[0].sql
+            );
+            assert!(plan.queries[0].not_pushed.is_empty());
+        }
 
-        let sqlite = plan_queries(&report, &params, Dialect::Sqlite);
-        assert!(!sqlite.queries[0].not_pushed.is_empty());
+        report.data_definition.record_selection = Some(Formula(
+            "{orders.region} = {?Region} and {@custom} = 1".into(),
+        ));
+        let partial = plan_queries(&report, &params, Dialect::Sqlite);
+        assert!(
+            partial.queries[0].sql.contains("'West'"),
+            "{}",
+            partial.queries[0].sql
+        );
+        assert_eq!(
+            partial.queries[0].not_pushed,
+            vec!["{@custom} = 1".to_string()]
+        );
     }
 }
