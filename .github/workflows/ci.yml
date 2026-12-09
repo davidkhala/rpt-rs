@@ -373,8 +373,8 @@ jobs:
         run: |
           set -euo pipefail
           cargo install cargo-about --version 0.9.3 --locked --features cli
-          cargo fetch --locked
-          cargo about generate --workspace --fail --locked --offline about.hbs -o THIRD-PARTY-NOTICES.md
+          cargo fetch
+          cargo about generate --workspace --fail --offline about.hbs -o THIRD-PARTY-NOTICES.md
       # Pass THIRD-PARTY-NOTICES.md to the per-target `release` jobs via workflow artifact rather
       # than publishing it as a standalone asset on the release page.
       - name: Upload third-party notices artifact

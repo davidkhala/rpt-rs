@@ -5535,7 +5535,7 @@
         "width": 960,
         "height": 840
       },
-      "text": "-",
+      "text": "",
       "font": {
         "family": "Rubik",
         "size_pt": 12.0,
@@ -5553,7 +5553,7 @@
       "align": "Left",
       "rotation": 0.0,
       "metrics": {
-        "advance": 120,
+        "advance": 0,
         "ascent": 192,
         "line_height": 288
       },

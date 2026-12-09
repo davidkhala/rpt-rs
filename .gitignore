@@ -7,6 +7,7 @@
 # Rust
 /target/
 **/*.rs.bk
+Cargo.lock
 
 # Local AI assistant context — could reference sensitive research/schema; keep out of the repo.
 /CLAUDE.md
