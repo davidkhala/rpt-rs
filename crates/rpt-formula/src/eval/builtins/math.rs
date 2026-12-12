@@ -55,10 +55,9 @@ pub(super) fn call(b: MathFn, name: &str, args: &[Value]) -> Result<Value, EvalE
         }
         B::RoundUp => {
             // Round away from zero to `places` decimals (default 0).
-            let places = opt_num(args, 1).unwrap_or(0.0) as i32;
-            let scale = 10f64.powi(places);
+            let places = opt_num(args, 1).unwrap_or(0.0);
             map_numeric(name, args, 0, |n| {
-                n.signum() * (n.abs() * scale).ceil() / scale
+                at_places(n, places, |x| x.signum() * x.abs().ceil())
             })
         }
         B::MRound => {
@@ -74,15 +73,13 @@ pub(super) fn call(b: MathFn, name: &str, args: &[Value]) -> Result<Value, EvalE
         }
         B::Pi => Ok(Value::Number(std::f64::consts::PI)),
         B::Truncate => {
-            let places = opt_num(args, 1).unwrap_or(0.0) as i32;
-            let scale = 10f64.powi(places);
-            map_numeric(name, args, 0, |n| (n * scale).trunc() / scale)
+            let places = opt_num(args, 1).unwrap_or(0.0);
+            map_numeric(name, args, 0, |n| at_places(n, places, f64::trunc))
         }
         B::Round => {
-            let places = opt_num(args, 1).unwrap_or(0.0) as i32;
-            let scale = 10f64.powi(places);
+            let places = opt_num(args, 1).unwrap_or(0.0);
             // Half away from zero, like the engine (f64::round is half-away too).
-            map_numeric(name, args, 0, |n| (n * scale).round() / scale)
+            map_numeric(name, args, 0, |n| at_places(n, places, f64::round))
         }
         B::Remainder => {
             let (a, b) = (num_arg(name, args, 0)?, num_arg(name, args, 1)?);
@@ -104,6 +101,30 @@ pub(super) fn call(b: MathFn, name: &str, args: &[Value]) -> Result<Value, EvalE
             Value::Array(a) => Ok(Value::Number(a.len() as f64)),
             v => Err(mismatch(name, v)),
         },
+    }
+}
+
+/// Apply the whole-number step `f` to `n` at `places` decimals (negative `places` round to tens,
+/// hundreds, …). Scaling by `10^places` overflows to infinity (or underflows to zero) for extreme
+/// `places`, and `inf / inf` / `0 / 0` would turn a perfectly good number into `NaN`, so those cases
+/// are resolved without scaling: a value too small to have a digit at that place is already exact,
+/// and one rounded to a place beyond its magnitude is zero.
+fn at_places(n: f64, places: f64, f: impl Fn(f64) -> f64) -> f64 {
+    // `as i32` saturates, and `-i32::MIN` would overflow; every place past ±400 behaves the same.
+    let places = places.clamp(-400.0, 400.0) as i32;
+    if places >= 0 {
+        let scale = 10f64.powi(places);
+        let scaled = n * scale;
+        if scale.is_infinite() || !scaled.is_finite() {
+            return n;
+        }
+        f(scaled) / scale
+    } else {
+        let scale = 10f64.powi(-places);
+        if scale.is_infinite() {
+            return 0.0;
+        }
+        f(n / scale) * scale
     }
 }
 
@@ -221,6 +242,37 @@ mod tests {
         assert_eq!(num("MRound(11, 3)"), 12.0);
         assert_eq!(num("RoundUp(2.341, 2)"), 2.35);
         assert_eq!(num("RoundUp(-2.341, 2)"), -2.35);
+    }
+
+    /// `10^places` overflows to infinity (or underflows to zero) for extreme `places`; the resulting
+    /// `inf / inf` used to turn an ordinary number into `NaN`.
+    #[test]
+    fn rounding_at_extreme_places_keeps_the_number() {
+        for f in ["Round", "Truncate", "RoundUp"] {
+            // Far more places than a double has digits: the value is already exact.
+            for places in ["310", "400", "100000", "9999999999999"] {
+                assert_eq!(num(&format!("{f}(1.5, {places})")), 1.5, "{f} at {places}");
+                assert_eq!(
+                    num(&format!("{f}(-1.5, {places})")),
+                    -1.5,
+                    "{f} at {places}"
+                );
+            }
+            // Rounding to a place beyond the value's magnitude leaves nothing but zero.
+            for places in ["-400", "-100000", "-9999999999999"] {
+                assert_eq!(
+                    num(&format!("{f}(1234, {places})")).abs(),
+                    0.0,
+                    "{f} at {places}"
+                );
+            }
+        }
+        // In-range places are unchanged.
+        assert_eq!(num("Round(1234.5678, -2)"), 1200.0);
+        assert_eq!(num("Round(1.255, 2)"), 1.25);
+        assert_eq!(num("Truncate(-1234.567, 2)"), -1234.56);
+        // A huge value times a modest scale overflows `n * scale`; it must stay itself, not `inf`/`NaN`.
+        assert_eq!(num("Round(10 ^ 300, 20)"), 1e300);
     }
 
     #[test]

@@ -38,7 +38,7 @@ use rpt_data::{Cell, Column, Row, RowData, RowSource};
 use rpt_model::{Database, Report};
 use rpt_query::{build_query_for_report, build_query_full, Dialect, QueryColumn, SqlQuery, Value};
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 /// The TLS connector shared by every connection: rustls verifying against the OS trust store.
@@ -54,11 +54,17 @@ fn tls_connector() -> MakeRustlsConnect {
             MakeRustlsConnect::with_native_certs()
                 .map(|(connector, _partial_errors)| connector)
                 .unwrap_or_else(|_| {
-                    MakeRustlsConnect::new(
-                        rustls::ClientConfig::builder()
-                            .with_root_certificates(rustls::RootCertStore::empty())
-                            .with_no_client_auth(),
-                    )
+                    // `ClientConfig::builder()` is deprecated since rustls 0.23.49 (it installs a
+                    // process-wide default provider as a side effect); name the provider explicitly.
+                    // aws-lc-rs is the provider this crate's `tokio-postgres-rustls` feature selects.
+                    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+                        rustls::crypto::aws_lc_rs::default_provider(),
+                    ))
+                    .with_safe_default_protocol_versions()
+                    .expect("aws-lc-rs supports rustls' default protocol versions")
+                    .with_root_certificates(rustls::RootCertStore::empty())
+                    .with_no_client_auth();
+                    MakeRustlsConnect::new(config)
                 })
         })
         .clone()

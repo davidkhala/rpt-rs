@@ -53,6 +53,14 @@ jobs:
         run: cargo fmt --all --check
       - name: Clippy
         run: cargo clippy --all-targets --all-features -- -D warnings
+      # `[workspace.lints.rustdoc] broken_intra_doc_links = "deny"` is only enforced when rustdoc runs,
+      # and clippy/build never run it — a dead intra-doc link (or one to a private item) otherwise
+      # lands unnoticed. `--lib` because the bins `rpt-data`/`rpt-render` share an output name with
+      # the `rpt_data`/`rpt_render` libs, which rustdoc reports as a filename collision.
+      - name: Docs (rustdoc warnings are errors)
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --lib --no-deps --all-features
       # --all-targets compiles every binary (rpt, rpt-data, rpt-render) and test/bench target, so a
       # broken build in any of them fails CI here rather than only when that target is exercised.
       - name: Build (all features, all targets)

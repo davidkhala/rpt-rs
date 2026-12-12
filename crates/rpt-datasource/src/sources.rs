@@ -16,7 +16,7 @@ pub struct DataSource {
     pub driver: Option<String>,
     /// Stored connection user name, when non-empty.
     pub user: Option<String>,
-    /// Connection kind label (formatted [`ConnectionKind`](rpt_model::ConnectionKind)).
+    /// Connection kind label (formatted [`ConnectionInfoKind`](rpt_model::ConnectionInfoKind)).
     pub kind: String,
     /// How many tables (across main + subreports) draw from this source.
     pub table_count: usize,

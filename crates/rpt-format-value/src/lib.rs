@@ -643,15 +643,32 @@ pub enum FormatSpec {
 /// IEEE-754 representation shortfall on exact decimal midpoints (e.g. `53.90 * 0.75 = 40.425`,
 /// whose scaled `f64` is `4042.4999999999995`). Multiplicative tolerance keeps `0.0` exact
 /// and never nudges values genuinely below half (e.g. `0.49999999`).
+///
+/// The tolerance is relative, so it only stays a *sub-unit* nudge while the scaled value is below
+/// `1e11`; past that it would itself add a whole unit (`1.0` at 12 decimals read `1.000000000001`).
+/// There an `f64`'s own spacing is already coarser than any midpoint shortfall worth correcting, so
+/// the plain round is used.
 fn round_scaled(abs_value: f64, scale: f64) -> f64 {
-    (abs_value * scale * (1.0 + 1e-12)).round()
+    let scaled = abs_value * scale;
+    if scaled < 1e11 {
+        (scaled * (1.0 + 1e-12)).round()
+    } else {
+        scaled.round()
+    }
 }
 
-/// Format a number per `spec`. Rounds half away from zero (the engine's rule).
+/// Most decimal places a number is rendered with. An `f64` carries about 15–17 significant digits, so
+/// places past this are float noise (`ToText(1, 40)` read `1.000000000000100014…`), and an unbounded
+/// count reaches `format!`'s width limit — a formula's `ToText(x, 70000)` would panic the renderer.
+pub const MAX_DECIMALS: u32 = 15;
+
+/// Format a number per `spec`. Rounds half away from zero (the engine's rule). `spec.decimals` is
+/// capped at [`MAX_DECIMALS`].
 pub fn format_number(value: f64, spec: &NumberFormat) -> String {
     let value = apply_reverse_sign(value, spec);
     let neg = value < 0.0;
-    let scale = 10f64.powi(spec.decimals as i32);
+    let decimals = spec.decimals.min(MAX_DECIMALS);
+    let scale = 10f64.powi(decimals as i32);
     let scaled = round_scaled(value.abs(), scale);
     if let Some(text) = zero_override(scaled, spec) {
         return text;
@@ -660,19 +677,16 @@ pub fn format_number(value: f64, spec: &NumberFormat) -> String {
     let frac_part = (scaled % scale) as u128;
 
     let mut int_str = int_part.to_string();
-    if !spec.leading_zero && int_part == 0 && spec.decimals > 0 {
+    if !spec.leading_zero && int_part == 0 && decimals > 0 {
         int_str.clear();
     } else if spec.use_thousands {
         int_str = group_thousands(&int_str, spec.thousands_sep);
     }
 
     let mut body = int_str;
-    if spec.decimals > 0 {
+    if decimals > 0 {
         body.push(spec.decimal_sep);
-        body.push_str(&format!(
-            "{frac_part:0width$}",
-            width = spec.decimals as usize
-        ));
+        body.push_str(&format!("{frac_part:0width$}", width = decimals as usize));
     }
     let signed = apply_negative(&body, neg, spec.negative);
     if spec.reserve_sign && !neg {
@@ -687,7 +701,7 @@ pub fn format_currency(value: f64, spec: &CurrencyFormat) -> String {
     // The sign wraps the whole thing; format the magnitude with the symbol, then apply the sign.
     let value = apply_reverse_sign(value, &spec.number);
     let neg = value < 0.0;
-    let scale = 10f64.powi(spec.number.decimals as i32);
+    let scale = 10f64.powi(spec.number.decimals.min(MAX_DECIMALS) as i32);
     // A zero override replaces the whole rendering, symbol included, so it is resolved before the
     // amount is built rather than substituted into it.
     if let Some(text) = zero_override(round_scaled(value.abs(), scale), &spec.number) {
@@ -1367,5 +1381,46 @@ mod tests {
         assert_eq!(format_number(0.49999999, &int_spec), "0");
         assert_eq!(format_number(0.0049999, &spec), "0.00");
         assert_eq!(format_number(0.0, &spec), "0.00");
+    }
+
+    /// A formula can ask for any number of decimals (`ToText(x, 70000)`); an uncapped count reached
+    /// `format!`'s width limit and panicked, and anything past `f64`'s precision printed noise digits.
+    #[test]
+    fn decimals_are_capped_instead_of_panicking_or_printing_noise() {
+        let huge = NumberFormat {
+            decimals: u32::MAX,
+            ..NumberFormat::default()
+        };
+        let capped = NumberFormat {
+            decimals: MAX_DECIMALS,
+            ..NumberFormat::default()
+        };
+        for v in [1.0, -1.5, 0.0, 1234.5678, 1e300, f64::MAX] {
+            assert_eq!(format_number(v, &huge), format_number(v, &capped));
+        }
+        // The relative rounding tolerance must not add a whole unit at high decimal counts.
+        for d in 10..=MAX_DECIMALS {
+            let spec = NumberFormat {
+                decimals: d,
+                ..NumberFormat::default()
+            };
+            assert_eq!(
+                format_number(1.0, &spec),
+                format!("1.{}", "0".repeat(d as usize)),
+                "{d} decimals"
+            );
+        }
+        // 70 000 was enough to panic before the cap.
+        let large = NumberFormat {
+            decimals: 70_000,
+            ..NumberFormat::default()
+        };
+        assert_eq!(format_number(1.0, &large), "1.000000000000000");
+
+        let cur = CurrencyFormat {
+            number: huge,
+            ..CurrencyFormat::default()
+        };
+        assert_eq!(format_currency(1.0, &cur), "$1.000000000000000");
     }
 }

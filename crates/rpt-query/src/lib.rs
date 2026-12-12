@@ -147,7 +147,7 @@ pub enum Dialect {
     /// SQLite (`CAST(x AS TEXT)` casts, `"…"` quoting).
     Sqlite,
     /// Microsoft SQL Server (T-SQL): `[…]` quoting and a typed text conversion per column
-    /// ([`Dialect::cast_value`]) so a number, date, time or flag arrives as the text `rpt-data` parses.
+    /// (`Dialect::cast_value`) so a number, date, time or flag arrives as the text `rpt-data` parses.
     /// Always built by the hand-rolled path (`sea-query` has no SQL Server backend).
     MsSql,
 }
